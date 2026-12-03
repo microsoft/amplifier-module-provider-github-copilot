@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
@@ -24,6 +25,7 @@ from amplifier_core import (
 # Use _compat.py for consistent ConfigurationError import (W-03 code review)
 from ._compat import ConfigurationError
 from ._identity import PROVIDER_ID
+from .config._policy import load_billing_config
 
 # Contract: sdk-boundary:Membrane:MUST:1 — import from sdk_adapter package, not submodules
 from .sdk_adapter import extract_event_fields
@@ -152,6 +154,28 @@ class AccumulatedResponse:
     is_complete: bool = False
 
 
+def merge_usage_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge the ``assistant.usage`` payloads of one send into one usage record.
+
+    One send can bill several runtime API calls (the runtime retries a response
+    cut off by the output limit on its own). Token fields come from the last
+    payload, which describes the final context; the metered cost is the sum of
+    every payload, and unknown (``None``) when any payload's amount is unknown.
+
+    Contract: streaming-contract:usage:MUST:7
+    """
+    merged = dict(events[-1])
+    total: Decimal | None = Decimal(0)
+    for event in events:
+        nano = event.get("total_nano_aiu")
+        if nano is None:
+            total = None
+            break
+        total = total + nano if total is not None else None
+    merged["total_nano_aiu"] = total
+    return merged
+
+
 @dataclass
 class StreamingAccumulator:
     """Accumulates streaming domain events into final response."""
@@ -178,6 +202,17 @@ class StreamingAccumulator:
     # Each entry: {"type": "text"|"thinking"|"tool_call", ...data}
     # Contract: streaming-contract:StreamingResponse:MUST:2 (P1-3 fix)
     _ordered_blocks: list[dict[str, Any]] = field(default_factory=lambda: [])
+
+    @property
+    def output_started(self) -> bool:
+        """True once the runtime has produced any content, thinking or tool call."""
+        return bool(self._ordered_blocks)
+
+    @property
+    def metered_cost_usd(self) -> Decimal | None:
+        """USD cost of the recorded usage; None when absent or not fully metered."""
+        nano_aiu: Decimal | None = (self.usage or {}).get("total_nano_aiu")
+        return load_billing_config().usd(nano_aiu) if nano_aiu is not None else None
 
     @property
     def text_content(self) -> str:
@@ -368,18 +403,31 @@ class StreamingAccumulator:
         # The SDK populates cache_read_tokens on cache hits. cache_write_tokens
         # is defined in the SDK schema (session_events.Data.cache_write_tokens)
         # but is not currently populated by the SDK even when a cache write occurs.
-        # reasoning_tokens is intentionally omitted (defaults to None): the SDK
-        # does not expose a separate reasoning token count; thinking tokens are
-        # included in output_tokens.
-        # Contract: streaming-contract:usage:MUST:2
+        # reasoning_tokens is forwarded when the runtime reports it; it is a
+        # breakdown of output_tokens, which already includes thinking tokens.
+        # Contract: streaming-contract:usage:MUST:2, streaming-contract:usage:MUST:4
+        # Cost is the runtime-metered amount converted at list price; absent
+        # (None) whenever the runtime did not report a complete amount.
+        # Contract: streaming-contract:usage:MUST:6
         usage: Any | None = None
         if self.usage:
+            nano_aiu: Decimal | None = self.usage.get("total_nano_aiu")
+            billing = load_billing_config()
+            billing_extras: dict[str, Any] = {}
+            if nano_aiu is not None:
+                billing_extras["ai_credits"] = str(billing.credits(nano_aiu))
+            multiplier = self.usage.get("premium_request_multiplier")
+            if multiplier is not None:
+                billing_extras["premium_request_multiplier"] = multiplier
             usage = Usage(
                 input_tokens=self.usage.get("input_tokens", 0),
                 output_tokens=self.usage.get("output_tokens", 0),
                 total_tokens=self.usage.get("total_tokens", 0),
                 cache_read_tokens=self.usage.get("cache_read_tokens"),
                 cache_write_tokens=self.usage.get("cache_write_tokens"),
+                reasoning_tokens=self.usage.get("reasoning_tokens"),
+                cost_usd=billing.usd(nano_aiu) if nano_aiu is not None else None,
+                **billing_extras,
             )
 
         # Normalize finish_reason for orchestrator
@@ -419,6 +467,7 @@ class StreamingAccumulator:
 
         # Contract: content_blocks is None when empty (not empty list)
         # streaming-contract:StreamingResponse:MUST:4
+        resolved_model = self.usage.get("resolved_model") if self.usage else None
         return StreamingChatResponse(
             content=content,
             tool_calls=tool_calls,
@@ -426,6 +475,8 @@ class StreamingAccumulator:
             finish_reason=normalized_finish_reason,
             content_blocks=content_blocks if content_blocks else None,
             text=self.text_content or None,
+            # Contract: streaming-contract:usage:MUST:5
+            metadata={"github_copilot_resolved_model": resolved_model} if resolved_model else None,
         )
 
 

@@ -88,6 +88,11 @@ class SessionEventData:
     total_tokens: int | None = None
     tool_requests: list[dict[str, Any]] | None = None
 
+    # assistant.usage billing fields (SDK AssistantUsageData)
+    ai_credits_status: str | None = None
+    copilot_usage: Any | None = None
+    cost: float | None = None
+
     # P2-8: Missing fields from real SDK
     ephemeral: bool = False  # Whether message is ephemeral (thinking/reasoning)
     parent_id: str | None = None  # Parent message ID for threading

@@ -94,7 +94,7 @@ class EventRouter:
         queue: asyncio.Queue[Any],
         idle_event: asyncio.Event,
         error_holder: list[Exception],
-        usage_holder: list[dict[str, int | None]],
+        usage_holder: list[dict[str, Any]],
         capture_handler: ToolCaptureHandler,
         ttft_state: dict[str, Any],
         ttft_threshold_ms: int,
@@ -166,12 +166,14 @@ class EventRouter:
 
         # 1. Capture usage immediately to avoid race condition
         # SDK sends assistant.usage AFTER session.idle in some cases
-        # Contract: streaming-contract:usage:MUST:1
+        # Contract: streaming-contract:usage:MUST:1, MUST:7 (every payload is kept)
         if is_usage:
             usage_data = extract_usage_data(sdk_event)
             if usage_data:  # pragma: no branch — usage events always have data
-                self._usage.clear()
                 self._usage.append(usage_data)
+            # The holder is the only owner of usage: a queued copy would replace
+            # the merged total when the queue is drained after it.
+            return
 
         # 2. Idle detection
         if is_idle:

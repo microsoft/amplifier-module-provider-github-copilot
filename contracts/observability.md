@@ -1,8 +1,17 @@
 # Contract: Observability
 
 ## Version
-- **Current:** 1.4 (reasoning_effort drop reclassified as best-effort: a value the resolved model cannot consume is dropped to `None` with a WARNING (caller) / INFO (operator) log and the `reasoningEffort` field omitted on the wire, not a pre-flight `ConfigurationError`; malformed tokens still raise. Event-emission policy unchanged.)
-- **Prior:** 1.3 (Raw Debug Payload Defined)
+- **Current:** 2.3 (Cost:MUST:3: output the runtime sent before an error or cancellation counts as started.)
+- **Prior:** 2.2 (a metered attempt is charged even when it later fails; Cost:MUST:5.)
+- **Prior:** 2.1 (Debug:MUST:4: raw `llm:response` carries no message content.)
+- **Prior:** 2.0 (`llm:response` `usage.cost_usd` is the whole-call cost: retries and the discarded fake-tool attempt are included; Cost:MUST:4.)
+- **Prior:** 1.9 (`llm:response` `model` is the model actually used; `requested_model` added for `auto`; Events:SHOULD:4.)
+- **Prior:** 1.8 (the discarded fake-tool attempt counts toward the session cost; Cost:MUST:3.)
+- **Prior:** 1.7 (cost reporting: `llm:response` `usage.cost_usd` and the `session.cost` contributor; Cost:MUST:1-3.)
+- **Prior:** 1.6 (`llm:response` carries `resolved_model` for `auto` requests; Events:SHOULD:4.)
+- **Prior:** 1.5 (`llm:request` carries the per-call `request_id` that the stream_block events already use, so the kernel adopts it and every event of the call joins on one id; Events:MUST:7.)
+- **Prior:** 1.4 (reasoning_effort drop reclassified as best-effort: a value the resolved model cannot consume is dropped to `None` with a WARNING (caller) / INFO (operator) log and the `reasoningEffort` field omitted on the wire, not a pre-flight `ConfigurationError`; malformed tokens still raise. Event-emission policy unchanged.)
+- **Earlier:** 1.3 (Raw Debug Payload Defined)
 - **Module Reference:** provider, completion
 - **Config:** No file — `raw` flag is a provider `config:` key (see behaviors:Retry:MUST:7 for config key format)
 - **Status:** IMPLEMENTED (event emission)
@@ -43,12 +52,18 @@ This contract defines observability policy for provider instrumentation. Observa
    (`[REQUEST_ADAPTER]` prefix) rather than diff `llm:request_count -
    llm:response_count`. See `provider-protocol:complete:MUST:11` for the
    pre-flight shape gate that owns this exemption.
+7. **MUST** put the per-call `request_id` in the `llm:request` payload — the same
+   id the call's `stream_block*` events carry. The kernel adopts an explicit
+   `request_id` and echoes it on the terminal `llm:response` / `provider:error`
+   (and on `provider:retry`), so one id joins every event of the call. Retries
+   within one `complete()` share it.
 
 ### SHOULD Constraints
 
 1. **SHOULD** include correlation IDs for tracing
 2. **SHOULD** include model ID in all events
 3. **SHOULD** include `sdk_pid` in `llm:response` for SDK log file correlation (`<provider_home>/logs/process-*-{pid}.log`; `provider_home` is governed by `filesystem-layout:Paths:MUST:1`, defaulting to `~/.amplifier-provider-github-copilot/`)
+4. **SHOULD** report in `llm:response` the model actually used. For an `auto` request, `model` is the concrete model the runtime chose (from `assistant.usage`); `requested_model` keeps the requested id (`auto`) and `resolved_model` repeats the chosen id for compatibility. When the SDK reports no resolved model, `model` stays `auto` and both extra fields are omitted. Explicit model requests omit both extra fields and `model` is the requested id. The chosen id is also on `ChatResponse.metadata["github_copilot_resolved_model"]`. `llm:request` keeps `model` as the requested id.
 
 ---
 
@@ -101,6 +116,11 @@ When `raw=true`, the `llm:request` event payload **MUST** include:
 3. **MUST** include `prompt_length` (int) — character count of the formatted prompt string.
    MUST NOT include the full prompt text (user data, unbounded size).
 
+4. **MUST NOT** include message content (text or content blocks) in the `llm:response` raw payload; it
+   carries `text_length`, `content_block_count`, `tool_calls` and `finish_reason` only. Consumers that
+   rebuild transcripts from `raw.content` (for example context-intelligence reconstruct) must read the
+   session transcript instead; content is private and `raw` is a debug flag, not a data channel.
+
 **Why not include full prompt/system_message content:**
 - Prompts are user data and can be 100k+ characters in multi-turn sessions
 - System messages contain bundle persona instructions (large, config-level data)
@@ -125,6 +145,18 @@ implementation never parsed these values.
 
 ---
 
+## Cost Reporting
+
+The `usage` payload of `llm:response` and the kernel `session.cost` channel report the USD value of the metered usage. The amount comes from the runtime's `assistant.usage` event (see `streaming-contract:usage:MUST:6`), never from token counts times a price.
+
+1. **MUST** include `cost_usd` in the `usage` payload of every successful `llm:response` as an exact decimal string, or `None` when the cost is unknown. `None` never means free.
+2. **MUST** register one `session.cost` contributor named `provider-github-copilot` per `mount()`, backed by a total owned by that mount. The kernel may mount a provider more than once per session and appends contributors; a per-mount total means only the provider instance that serves calls reports data, so the session total is never counted twice.
+3. **MUST** return `None` from the contributor before any call completes, and `{"cost_usd": None}` once any call had an unknown cost: a partial sum is not a session cost. A call that fails or is cancelled after the runtime began producing output (any content, thinking or tool-call event it sent, whether or not the caller consumed it) is billed without a usage report, so it counts as unknown; a call rejected before any output is unbilled and leaves the total unchanged. The discarded first attempt of a fake-tool correction is billed too, so its cost (or unknown) is added before the retry.
+4. **MUST** report in `llm:response` `usage.cost_usd` the sum of every billed attempt of that call: transient-retry attempts that failed after output, the discarded fake-tool attempt, and the final answer. An attempt with unknown cost makes the call cost `None`. A replay of `llm:response` costs then equals the `session.cost` total. Token counts stay those of the final answer.
+5. **MUST** charge an attempt whose metered usage arrived, whatever happens after: an error or cancellation after the usage report does not drop it. Only an attempt that produced output but no usage report is unknown (clause 3); an attempt with neither is unbilled. The runtime can bill several API calls inside one send (it re-asks on its own when a response hits the output limit), so every `assistant.usage` payload of the attempt counts (`streaming-contract:usage:MUST:7`).
+
+---
+
 ## Test Anchors
 
 | Anchor | Clause |
@@ -135,11 +167,19 @@ implementation never parsed these values.
 | `observability:Events:MUST:4` | Work without coordinator (standalone mode) |
 | `observability:Events:MUST:5` | MUST NOT assume coordinator.hooks.emit() exists |
 | `observability:Events:MUST:6` | Pre-flight ConfigurationError exempt from request/response emission |
+| `observability:Events:MUST:7` | llm:request carries the call's request_id (joins stream_block events) |
 | `observability:Events:SHOULD:3` | Include sdk_pid in llm:response |
+| `observability:Events:SHOULD:4` | llm:response `model` is the model actually used; `requested_model`/`resolved_model` for `auto` |
+| `observability:Cost:MUST:1` | llm:response usage.cost_usd is an exact string or None |
+| `observability:Cost:MUST:2` | One `session.cost` contributor per mount, with a per-mount total |
+| `observability:Cost:MUST:3` | Unknown cost makes the total unknown; no data before the first call |
+| `observability:Cost:MUST:4` | `llm:response` `usage.cost_usd` is the sum of every billed attempt of the call (it equals the `session.cost` gain); any unknown attempt makes it `None` |
+| `observability:Cost:MUST:5` | A metered attempt is charged even if it later errors or is cancelled; all usage payloads of one send are summed |
 | `observability:Verbosity:MUST:1` | Single raw flag |
 | `observability:Debug:MUST:1` | raw=true → tool_schemas list in llm:request raw payload |
 | `observability:Debug:MUST:2` | raw=true → system_message_length int in llm:request raw payload |
 | `observability:Debug:MUST:3` | raw=true → prompt_length int in llm:request raw payload |
+| `observability:Debug:MUST:4` | raw `llm:response` payload has counts, lengths and finish reason only; no message content |
 | `observability:Payload:SHOULD:1` | Type-safe content counting |
 | `observability:Payload:SHOULD:2` | Type-safe tool name extraction |
 | `observability:Redaction:SHOULD:1` | Redaction audit trail |

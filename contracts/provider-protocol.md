@@ -1,7 +1,7 @@
 # Contract: Provider Protocol
 
 ## Version
-- **Current:** 1.6 (v2.1 Kernel-Validated)
+- **Current:** 1.7 (v2.1 Kernel-Validated; `session.cost` contributor)
 - **Module Reference:** amplifier_module_provider_github_copilot/provider.py
 - **Amplifier Contract:** amplifier-core PROVIDER_CONTRACT.md
 - **Status:** Specification
@@ -9,6 +9,7 @@
 - **Updated:** 2026-09-29 - Added `complete:MUST:15`: a serialized prompt that contains assistant or tool turns starts with a fixed history preamble. The SDK delivers the whole conversation as one user message, and without the preamble gpt-6-sol, gpt-6-luna, and gpt-5.6-terra repeated a completed tool call instead of answering from its result.
 - **Updated:** 2026-09-29 - `complete:MUST:11`: SDK v1.0.15 adds `"max"` to the `ReasoningEffort` Literal, so `"none"` is now the only fallback-allowlist value outside the SDK Literal. The allowlist membership is unchanged.
 - **Updated:** 2026-12-02 - SDK moved to `microsoft-copilot-sdk` 2.0.6: `create_session` options are grouped, so `max_output_tokens` (`complete:MUST:10`) is forwarded as `inference={"capabilities": ModelCapabilitiesOverride(limits=ModelCapabilitiesOverrideLimits(...))}` (replaces `model_capabilities` / `ModelLimitsOverride`), and `reasoning_effort` / `context_tier` (`complete:MUST:11-13`) are forwarded under `inference`. The `client.session(...)` kwargs the provider passes are unchanged. Per-tier prompt budgets are read from `billing.token_prices.max_prompt_tokens` (was `context_max`). Per-SDK-version "relies on" notes were dropped; the minimum supported SDK is declared once in `__init__.py`. Prior: `complete:MUST:11`: SDK v1.0.35 turns `copilot.session.ReasoningEffort` from a `Literal` into a plain `str` alias, so the SDK no longer enumerates effort levels. The provider allowlist (`none, low, medium, high, xhigh, max`) is unchanged and remains the static shape gate; per-model rejection stays with the Layer-2 backstop.
+- **Updated:** 2026-12-03 - Added `mount:MUST:6`: `mount()` registers a `session.cost` contributor and hands the provider a per-mount cost callback, so the kernel session total reports metered usage (see `observability:Cost`).
 
 ---
 
@@ -37,6 +38,7 @@ async def mount(
 - **MUST** raise exception on failure (framework must distinguish failure from opt-out)
 - **MUST** register provider with coordinator via `coordinator.mount()`
 - **MUST** use process-level singleton for SDK client (memory efficiency)
+- **MUST** register a `session.cost` contributor via `coordinator.register_contributor()` after mounting the provider, with a total owned by that mount (`observability:Cost:MUST:2`)
 
 **Failure Semantics:**
 - Returning `None` indicates "provider chose not to load" (opt-out)
@@ -54,6 +56,7 @@ async def mount(
 | `provider-protocol:mount:MUST:2` | Returns cleanup callable |
 | `provider-protocol:mount:MUST:3` | Registers provider on coordinator |
 | `provider-protocol:mount:MUST:5` | Uses process-level singleton for SDK client |
+| `provider-protocol:mount:MUST:6` | Registers a per-mount `session.cost` contributor |
 
 ---
 
@@ -571,7 +574,7 @@ await self._emit_event("llm:request", {
 # Success
 await self._emit_event("llm:response", {
     "provider": self.name,
-    "model": model,
+    "model": resolved_model or model,  # model actually used; `request_id` joins to llm:request
     "status": "ok",
     "duration_ms": elapsed_ms,
     "usage": {

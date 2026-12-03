@@ -25,10 +25,11 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
+from decimal import Decimal
 from inspect import iscoroutinefunction
 from typing import Any, cast
 
@@ -114,6 +115,7 @@ from .sdk_adapter import (
     resolve_effective_window,
 )
 from .security_redaction import diagnostic_error_message, image_error_scope, image_errors_enabled
+from .session_cost import SessionCost
 from .streaming import (
     MAX_EXTRACTION_DEPTH,
     AccumulatedResponse,
@@ -123,6 +125,7 @@ from .streaming import (
     StreamingAccumulator,
     extract_response_content,
     load_event_config,
+    merge_usage_events,
     translate_event,
 )
 from .tool_parsing import parse_tool_calls
@@ -175,7 +178,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _image_submission_guard(
-    attachments: list[dict[str, Any]] | None, model: str,
+    attachments: list[dict[str, Any]] | None,
+    model: str,
 ) -> AsyncIterator[dict[str, bool]]:
     """Keep submission state outside timeout's cancellation-to-error boundary."""
     submitted = {"started": False}
@@ -185,8 +189,15 @@ async def _image_submission_guard(
         if attachments and submitted["started"]:
             # Includes TimeoutError raised by asyncio.timeout.__aexit__ AFTER
             # its inner CancelledError handler and bounded abort/cleanup.
-            translated = copy(exc) if isinstance(exc, LLMError) else translate_sdk_error(
-                exc, load_error_config(), provider=PROVIDER_ID, model=model,
+            translated = (
+                copy(exc)
+                if isinstance(exc, LLMError)
+                else translate_sdk_error(
+                    exc,
+                    load_error_config(),
+                    provider=PROVIDER_ID,
+                    model=model,
+                )
             )
             translated.retryable = False
             raise translated from None
@@ -510,6 +521,7 @@ class GitHubCopilotProvider:
         coordinator: ModuleCoordinator | None = None,
         *,
         client: CopilotClientWrapper | None = None,
+        add_cost: Callable[[Decimal | None], None] | None = None,
     ) -> None:
         """Initialize provider.
 
@@ -518,9 +530,12 @@ class GitHubCopilotProvider:
             coordinator: Optional Amplifier kernel coordinator.
             client: Optional pre-created client for singleton injection.
                     If None, creates a new CopilotClientWrapper.
+            add_cost: Optional callback receiving each completed call's USD cost
+                    (``None`` when unknown); feeds the ``session.cost`` channel.
 
         """
         self.config = config or {}
+        self._add_cost = add_cost
         self._model_filters = ModelFilters.parse(
             self.config.get("model_filters", {"latest_per_family": True, "hide_dated": True})
         )
@@ -815,6 +830,17 @@ class GitHubCopilotProvider:
                 model_id=model,
             )
 
+        # Every billed attempt of this call (retries, discarded fake-tool attempt,
+        # final answer) lands here and in the session total, so the llm:response cost
+        # equals what session.cost gained for the call.
+        # Contract: observability:Cost:MUST:4
+        call_cost = SessionCost()
+
+        def charge(cost: Decimal | None) -> None:
+            call_cost.add(cost)
+            if self._add_cost:
+                self._add_cost(cost)
+
         # Create lifecycle context for observability (handles timing)
         # raw=self._raw passes per-instance flag parsed once in __init__
         async with llm_lifecycle(self.coordinator, model, raw=self._raw) as ctx:
@@ -847,6 +873,7 @@ class GitHubCopilotProvider:
                 tool_count=len(internal_request.tools) if internal_request.tools else 0,
                 streaming=_use_streaming,
                 timeout=timeout_seconds,
+                request_id=request_id,
                 raw_request=build_request_payload_for_observability(
                     model=model,
                     request=request,
@@ -863,7 +890,8 @@ class GitHubCopilotProvider:
                 # If first attempt partially streams then fails, retry must start fresh
                 accumulator = StreamingAccumulator()
                 try:
-                    await self._execute_sdk_completion(
+                    await self._execute_billed_completion(
+                        charge=charge,
                         client=self._client,
                         model=model,
                         prompt=internal_request.prompt,
@@ -989,6 +1017,11 @@ class GitHubCopilotProvider:
                 )
                 log_retry(ftd_config, correction_attempt, ftd_config.max_correction_attempts)
 
+                # The runtime bills the discarded attempt too.
+                # Contract: observability:Cost:MUST:3
+                discarded_usage = accumulator.to_chat_response().usage
+                charge(discarded_usage.cost_usd if discarded_usage else None)
+
                 corrected_prompt = (
                     internal_request.prompt + "\n\n[User]: " + ftd_config.correction_message
                 )
@@ -1005,7 +1038,8 @@ class GitHubCopilotProvider:
                         if internal_request.max_tokens is not None
                         else 512
                     )
-                    await self._execute_sdk_completion(
+                    await self._execute_billed_completion(
+                        charge=charge,
                         client=self._client,
                         model=model,
                         prompt=corrected_prompt,
@@ -1048,8 +1082,12 @@ class GitHubCopilotProvider:
                     # Contract: error-hierarchy.md — MUST translate SDK errors to kernel errors.
                     # The correction path must use the same error translation as the main path.
                     error_config_for_correction = load_error_config()
-                    translated = e if isinstance(e, LLMError) else translate_sdk_error(
-                        e, error_config_for_correction, provider=PROVIDER_ID, model=model
+                    translated = (
+                        e
+                        if isinstance(e, LLMError)
+                        else translate_sdk_error(
+                            e, error_config_for_correction, provider=PROVIDER_ID, model=model
+                        )
                     )
                     log_exhausted(ftd_config, correction_attempt + 1)
                     await ctx.emit_response_error(
@@ -1063,7 +1101,8 @@ class GitHubCopilotProvider:
             # Build response and emit success event
             response = accumulator.to_chat_response()
             response_tool_calls = len(response.tool_calls) if response.tool_calls else 0
-
+            response_cost = response.usage.cost_usd if response.usage else None
+            charge(response_cost)
             # DEBUG: Log response details before returning to orchestrator
             logger.debug(
                 "[COMPLETE] Returning response: finish_reason=%s, tool_calls=%d, "
@@ -1079,11 +1118,13 @@ class GitHubCopilotProvider:
                 usage_output=response.usage.output_tokens if response.usage else 0,
                 usage_cache_read=response.usage.cache_read_tokens if response.usage else None,
                 usage_cache_write=response.usage.cache_write_tokens if response.usage else None,
+                usage_cost_usd=call_cost.total(),
                 finish_reason=response.finish_reason,
                 content_blocks=len(response.content) if response.content else 0,
                 tool_calls=response_tool_calls,
                 sdk_session_id=accumulator.sdk_session_id,
                 sdk_pid=accumulator.sdk_pid,
+                resolved_model=(response.metadata or {}).get("github_copilot_resolved_model"),
                 raw_response=build_response_payload_for_observability(
                     response=response,
                     tool_calls=response_tool_calls,
@@ -1159,6 +1200,32 @@ class GitHubCopilotProvider:
             if info.id == model_id:
                 return info
         return None
+
+    async def _execute_billed_completion(
+        self,
+        accumulator: StreamingAccumulator,
+        charge: Callable[[Decimal | None], None] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Run one SDK completion; charge its metered cost whatever the outcome.
+
+        Every API call the runtime meters is billed, including a call that then
+        fails or is cancelled. A metered attempt is charged its usage amount; an
+        attempt that produced output without a usage report is billed an unknown
+        amount; one rejected before any output is unbilled.
+
+        Contract: observability:Cost:MUST:3, observability:Cost:MUST:5
+        """
+        try:
+            await self._execute_sdk_completion(accumulator=accumulator, **kwargs)
+        except BaseException:
+            charge = charge or self._add_cost
+            if charge:
+                if accumulator.usage:
+                    charge(accumulator.metered_cost_usd)
+                elif accumulator.output_started:
+                    charge(None)
+            raise
 
     async def _execute_sdk_completion(
         self,
@@ -1238,7 +1305,40 @@ class GitHubCopilotProvider:
                 # Usage holder: captures usage directly to avoid race condition
                 # SDK may send assistant.usage AFTER session.idle
                 # Contract: streaming-contract:usage:MUST:1
-                usage_holder: list[dict[str, int | None]] = []
+                usage_holder: list[dict[str, Any]] = []
+
+                def drain_events() -> None:
+                    """Move every routed event into the accumulator.
+
+                    Runs on every exit, so output the runtime sent before an error or
+                    a cancellation still counts as started. Contract: observability:Cost:MUST:3
+                    """
+                    while not event_queue.empty():
+                        sdk_event = event_queue.get_nowait()
+                        event_dict: dict[str, Any]
+                        if isinstance(sdk_event, dict):
+                            event_dict = cast(dict[str, Any], sdk_event)
+                        else:
+                            event_dict = extract_event_fields(sdk_event)
+
+                        domain_event = translate_event(event_dict, event_config)
+                        if domain_event is not None:
+                            accumulator.add(domain_event)
+
+                def record_usage() -> None:
+                    """Give the accumulator this attempt's usage, summed over its payloads.
+
+                    Runs on every exit, so a metered attempt that then fails or is
+                    cancelled is still charged. Contract: observability:Cost:MUST:5
+                    """
+                    if usage_holder:
+                        accumulator.add(
+                            DomainEvent(
+                                type=DomainEventType.USAGE_UPDATE,
+                                data=merge_usage_events(usage_holder),
+                            )
+                        )
+
                 # Use extracted ToolCaptureHandler for tool capture
                 # Contract: sdk-protection:ToolCapture:MUST:1,2
                 tool_capture_handler = ToolCaptureHandler(
@@ -1286,6 +1386,7 @@ class GitHubCopilotProvider:
                 connection_task: asyncio.Task[None] | None = None
                 watch_connection = getattr(sdk_session, "wait_for_disconnect", None)
                 if iscoroutinefunction(watch_connection):
+
                     async def watch() -> None:
                         try:
                             await watch_connection()
@@ -1381,42 +1482,16 @@ class GitHubCopilotProvider:
                                 )
 
                     # Now drain remaining events (including TURN_COMPLETE)
-                    while not event_queue.empty():
-                        sdk_event = event_queue.get_nowait()
-                        event_dict: dict[str, Any]
-                        if isinstance(sdk_event, dict):
-                            event_dict = cast(dict[str, Any], sdk_event)
-                        else:
-                            event_dict = extract_event_fields(sdk_event)
+                    drain_events()
 
-                        domain_event = translate_event(event_dict, event_config)
-                        if domain_event is not None:
-                            accumulator.add(domain_event)
-
-                    # Inject captured usage if accumulator doesn't have it
-                    # This handles race condition where assistant.usage arrives
-                    # after session.idle but before we finish draining the queue
-                    # Contract: streaming-contract:usage:MUST:1
-                    if not accumulator.usage and usage_holder:
-                        usage_data = usage_holder[0]
-                        accumulator.add(
-                            DomainEvent(
-                                type=DomainEventType.USAGE_UPDATE,
-                                data=usage_data,
-                            )
-                        )
-                        logger.debug(
-                            "[provider] Injected captured usage: %s",
-                            usage_data,
-                        )
-
+                    # Usage can arrive after session.idle and one send can carry several
+                    # payloads; the router's holder is merged once on exit (see finally).
+                    # Contract: streaming-contract:usage:MUST:1, MUST:7
                     # DEBUG: Log completion summary
                     logger.debug(
-                        "[SDK_COMPLETION] Complete: text_len=%d, tool_calls=%d, "
-                        "usage=%s, finish_reason=%s",
+                        "[SDK_COMPLETION] Complete: text_len=%d, tool_calls=%d, finish_reason=%s",
                         len(accumulator.text_content),
                         len(accumulator.tool_calls),
-                        accumulator.usage,
                         accumulator.finish_reason,
                     )
                     # Success path: close open block, flush consumer
@@ -1438,6 +1513,15 @@ class GitHubCopilotProvider:
                         logger.debug("[provider] Abort during cancellation failed; disconnecting")
                     raise
                 finally:
+                    record_usage()
+                    # Cost accounting must never replace the original error.
+                    with suppress(Exception):
+                        if not accumulator.tool_calls:
+                            for tool in tool_capture_handler.captured_tools:
+                                accumulator.add(
+                                    DomainEvent(type=DomainEventType.TOOL_CALL, data=tool)
+                                )
+                        drain_events()
                     unsubscribe()
                     for task in (connection_task, consumer_task):
                         if task is not None:

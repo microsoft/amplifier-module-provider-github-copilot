@@ -48,7 +48,7 @@ class _MockModuleCoordinator:
     """Minimal stub for amplifier_core.ModuleCoordinator used in prewarm tests."""
 
     async def mount(self, *args: Any, **kwargs: Any) -> None: ...
-
+    def register_contributor(self, channel: str, name: str, callback: Any) -> None: ...
 
 class TestLazyClientInit:
     """AC-1: Client not created until session() called.

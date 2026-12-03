@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
+from decimal import Decimal
 
 
 @dataclass(frozen=True)
@@ -107,10 +108,47 @@ def load_streaming_config() -> StreamingConfig:
     return StreamingConfig()
 
 
+@dataclass(frozen=True)
+class BillingPolicy:
+    """Conversion from Copilot metered AI units to USD.
+
+    Contract: streaming-contract:usage:MUST:6
+
+    GitHub meters Copilot usage in nano AI units (nano-AIU) and bills one AI
+    credit per 10^9 nano-AIU at a list price of $0.01 USD per credit
+    (https://docs.github.com/en/billing/concepts/product-billing/github-copilot-billing).
+    The result is the list-price value of the usage; plan allowances can
+    lower the amount actually billed.
+    """
+
+    nano_aiu_per_credit: Decimal = Decimal(10) ** 9
+    usd_per_credit: Decimal = Decimal("0.01")
+
+    def credits(self, nano_aiu: Decimal) -> Decimal:
+        """Return AI credits for a nano-AIU amount."""
+        return nano_aiu / self.nano_aiu_per_credit
+
+    def usd(self, nano_aiu: Decimal) -> Decimal:
+        """Return the list-price USD value for a nano-AIU amount."""
+        return self.credits(nano_aiu) * self.usd_per_credit
+
+
+@functools.lru_cache(maxsize=1)
+def load_billing_config() -> BillingPolicy:
+    """Load billing policy (hardcoded defaults).
+
+    Returns frozen BillingPolicy. Cached for performance parity
+    with the other loaders. Tests call .cache_clear().
+    """
+    return BillingPolicy()
+
+
 __all__ = [
+    "BillingPolicy",
     "CacheConfig",
     "RetryPolicy",
     "StreamingConfig",
+    "load_billing_config",
     "load_cache_config",
     "load_retry_config",
     "load_streaming_config",

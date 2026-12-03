@@ -4,7 +4,9 @@ These stubs satisfy pyright strict mode.
 The actual types come from the amplifier-core package at runtime.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Protocol
 
 from .llm_errors import AbortError as AbortError
@@ -165,6 +167,7 @@ class Usage:
     reasoning_tokens: int | None
     cache_read_tokens: int | None
     cache_write_tokens: int | None
+    cost_usd: Decimal | None
     def __init__(
         self,
         input_tokens: int,
@@ -173,6 +176,8 @@ class Usage:
         reasoning_tokens: int | None = ...,
         cache_read_tokens: int | None = ...,
         cache_write_tokens: int | None = ...,
+        cost_usd: Decimal | None = ...,
+        **extra: Any,
     ) -> None: ...
 
 
@@ -213,6 +218,9 @@ class ModuleCoordinator:
         module: Any,
         *,
         name: str | None = None,
+    ) -> None: ...
+    def register_contributor(
+        self, channel: str, name: str, callback: Callable[[], Any]
     ) -> None: ...
     async def unmount(self) -> None: ...
 

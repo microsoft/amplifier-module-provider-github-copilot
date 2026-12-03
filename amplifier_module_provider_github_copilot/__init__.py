@@ -115,6 +115,7 @@ from .provider import GitHubCopilotProvider  # noqa: E402
 
 # Contract: sdk-boundary:Membrane:MUST:1 — import from sdk_adapter package, not submodules
 from .sdk_adapter import AUTH_ENV_VARS, CopilotClientWrapper  # noqa: E402
+from .session_cost import SessionCost  # noqa: E402
 
 # Contract: provider-protocol:public_api:MUST:1 — must match pyproject.toml [project].version
 # Verified by tests/test_behaviors.py::TestPackageVersionConsistency
@@ -554,11 +555,20 @@ async def mount(
 
     try:
         logger.info("[MOUNT] Creating GitHubCopilotProvider...")
-        provider = GitHubCopilotProvider(config, coordinator, client=shared_client)
+        # One running total per mount: the kernel may mount twice per session and
+        # appends contributors, but only the provider that serves calls reports data.
+        # Contract: observability:Cost:MUST:2
+        session_cost = SessionCost()
+        provider = GitHubCopilotProvider(
+            config, coordinator, client=shared_client, add_cost=session_cost.add
+        )
         logger.info(f"[MOUNT] Provider created: {provider.name}")
 
         logger.info("[MOUNT] Mounting to coordinator...")
         await coordinator.mount("providers", provider, name=PROVIDER_ID)
+        coordinator.register_contributor(
+            "session.cost", f"provider-{PROVIDER_ID}", session_cost.contribution
+        )
         logger.info("[MOUNT] Provider mounted successfully")
 
         async def cleanup() -> None:

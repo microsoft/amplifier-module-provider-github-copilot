@@ -24,6 +24,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 # Use kernel constant for PROVIDER_RETRY to ensure protocol compliance
@@ -157,16 +158,19 @@ class LlmLifecycleContext:
         tool_count: int,
         streaming: bool,
         timeout: float | None,
+        request_id: str,
         raw_request: dict[str, Any] | None = None,
     ) -> None:
         """Emit llm:request event.
 
         Contract: observability:Events:MUST:2
+        Contract: observability:Events:MUST:7 — request_id joins the call's events
         Contract: observability:Verbosity:MUST:1 — raw flag controls inclusion
         """
         payload: dict[str, Any] = {
             "provider": self.provider_name,
             "model": self.model,
+            "request_id": request_id,
             "message_count": message_count,
             "tool_count": tool_count,
             "streaming": streaming,
@@ -195,17 +199,21 @@ class LlmLifecycleContext:
         usage_output: int,
         usage_cache_read: int | None = None,
         usage_cache_write: int | None = None,
+        usage_cost_usd: Decimal | None = None,
         finish_reason: str | None,
         content_blocks: int,
         tool_calls: int,
         sdk_session_id: str | None = None,
         sdk_pid: str | None = None,
+        resolved_model: str | None = None,
         raw_response: dict[str, Any] | None = None,
     ) -> None:
         """Emit llm:response event for successful completion.
 
         Contract: observability:Events:MUST:3
         Contract: observability:Events:SHOULD:3 — sdk_pid for log correlation
+        Contract: observability:Events:SHOULD:4 — ``model`` is the model actually used
+        Contract: observability:Cost:MUST:1 — usage.cost_usd as exact string or None
         Contract: observability:Verbosity:MUST:1 — raw flag controls inclusion
         """
         elapsed_ms = int((time.time() - self.start_time) * 1000)
@@ -226,10 +234,12 @@ class LlmLifecycleContext:
             usage_payload["cache_read_tokens"] = usage_cache_read
         if usage_cache_write is not None:
             usage_payload["cache_write_tokens"] = usage_cache_write
-
+        # Decimal is not JSON-safe; the string form is exact. None means unknown.
+        # Contract: observability:Cost:MUST:1
+        usage_payload["cost_usd"] = str(usage_cost_usd) if usage_cost_usd is not None else None
         payload: dict[str, Any] = {
             "provider": self.provider_name,
-            "model": self.model,
+            "model": resolved_model or self.model,
             "status": self.config.status.ok,
             "duration_ms": elapsed_ms,
             "usage": usage_payload,
@@ -246,6 +256,13 @@ class LlmLifecycleContext:
         # Contract: observability:Events:SHOULD:3
         if sdk_pid:
             payload["sdk_pid"] = sdk_pid
+
+        # Concrete model chosen by the runtime for an ``auto`` request.
+        # Contract: observability:Events:SHOULD:4
+        # ``model`` carries the model actually used; the requested id is kept apart.
+        if resolved_model:
+            payload["resolved_model"] = resolved_model
+            payload["requested_model"] = self.model
 
         # Enforce raw payload policy (contract: observability:Verbosity:MUST:1)
         if self.config.raw and raw_response:
