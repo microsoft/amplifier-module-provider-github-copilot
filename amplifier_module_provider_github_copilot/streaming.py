@@ -625,13 +625,13 @@ def _load_event_config_cached(config_path_str: str) -> EventConfig:
     """Internal cached loader - takes string path for hashability."""
     path = Path(config_path_str)
     if not path.exists():
-        return EventConfig()  # Graceful fallback on missing file
+        raise ConfigurationError(f"Event config not found: {path}", provider=PROVIDER_ID)
 
     with open(config_path_str, encoding="utf-8") as f:
         raw = yaml.safe_load(f)
 
     if not raw:
-        return EventConfig()
+        raise ConfigurationError("Event config is empty", provider=PROVIDER_ID)
 
     classifications = raw.get("event_classifications", {})
 
@@ -723,7 +723,8 @@ def _load_event_config_cached(config_path_str: str) -> EventConfig:
 def load_event_config(config_path: str | Path | None = None) -> EventConfig:
     """Load event classification config from YAML. Defaults to config/events.yaml.
 
-    Gracefully handles missing files by returning default config.
+    A missing or empty file raises ConfigurationError: an empty config would
+    classify every event as unknown (no idle, no text).
     Config lives inside the wheel at amplifier_module_provider_github_copilot/config/
     """
     if config_path is None:

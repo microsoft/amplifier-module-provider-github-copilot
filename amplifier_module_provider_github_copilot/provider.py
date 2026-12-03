@@ -787,8 +787,10 @@ class GitHubCopilotProvider:
             options=kwargs,
         )
 
-        # Load configs
+        # Load configs. Both load before any SDK call: the router runs inside SDK
+        # callbacks whose exceptions are swallowed, so a missing file must raise here.
         event_config = load_event_config()
+        load_error_config()
 
         # Effective model: request.model > runtime config > YAML default
         model = internal_request.model or self._effective_default_model

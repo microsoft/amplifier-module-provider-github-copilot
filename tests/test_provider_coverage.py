@@ -1309,3 +1309,35 @@ class TestFirstCompletionWarmsModelMetadata:
         with pytest.raises(AbortError):
             await asyncio.wait_for(task, timeout=5)
         assert provider._model_metadata_attempted is False
+
+
+@pytest.mark.asyncio
+async def test_missing_error_config_fails_before_any_sdk_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A missing errors.yaml raises in preflight; the SDK callback path never sees it.
+
+    The router loads the error config inside an SDK callback whose exceptions the
+    SDK swallows, so a late failure would hang the request instead of raising.
+
+    Contract: error-hierarchy:config:MUST:5
+    """
+    import importlib.resources
+
+    from amplifier_module_provider_github_copilot import error_translation
+    from amplifier_module_provider_github_copilot.error_translation import ConfigurationError
+    from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
+
+    def no_resources(*_: Any, **__: Any) -> Any:
+        raise ModuleNotFoundError("no resources")
+
+    error_translation._load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(importlib.resources, "files", no_resources)
+    monkeypatch.setattr(error_translation, "__file__", str(tmp_path / "error_translation.py"))
+    try:
+        client = MockCopilotClientWrapper(events=[text_delta_event("ok")])
+        provider = GitHubCopilotProvider(client=client)  # type: ignore[arg-type]
+        with pytest.raises(ConfigurationError, match="Error config not found"):
+            await asyncio.wait_for(provider.complete(_create_mock_request()), timeout=5)
+    finally:
+        error_translation._load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]

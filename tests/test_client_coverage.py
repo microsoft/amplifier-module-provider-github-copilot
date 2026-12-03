@@ -21,29 +21,25 @@ import pytest
 
 
 class TestLoadErrorConfigOnceFallback:
-    """_load_error_config_once returns empty ErrorConfig when load_error_config raises."""
+    """_load_error_config_once lets a load failure through."""
 
-    def test_exception_in_load_error_config_returns_default(self) -> None:
-        """Exception in load_error_config() → graceful fallback to empty ErrorConfig.
+    def test_exception_in_load_error_config_propagates(self) -> None:
+        """A broken bundled errors.yaml must not become an empty ErrorConfig.
 
-        Contract: behaviors:ErrorConfig:SHOULD:1 — graceful degradation
-        Lines 123-127 in sdk_adapter/client.py
+        Contract: error-hierarchy:config:MUST:5
         """
-        from amplifier_module_provider_github_copilot.error_translation import ErrorConfig
         from amplifier_module_provider_github_copilot.sdk_adapter.client import (
             _load_error_config_once,  # pyright: ignore[reportPrivateUsage]
         )
 
-        with patch(
-            "amplifier_module_provider_github_copilot.error_translation.load_error_config",
-            side_effect=Exception("load_error_config failed unexpectedly"),
+        with (
+            patch(
+                "amplifier_module_provider_github_copilot.error_translation.load_error_config",
+                side_effect=Exception("load_error_config failed unexpectedly"),
+            ),
+            pytest.raises(Exception, match="failed unexpectedly"),
         ):
-            result = _load_error_config_once()
-
-        # Should return empty ErrorConfig, not raise
-        assert isinstance(result, ErrorConfig)
-        # Empty config has no mappings
-        assert result.mappings == []
+            _load_error_config_once()
 
     def test_load_error_config_success_returns_config(self) -> None:
         """When load_error_config() succeeds, returns its result.

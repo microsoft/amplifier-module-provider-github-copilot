@@ -9,6 +9,8 @@
 version: "1.0"
 
 error_mappings:
+  # A purely numeric string pattern is an HTTP status, matched as a status token
+  # (not a number inside other text) and only after type and phrase patterns.
   # P0: Circuit breaker - MUST be FIRST (before timeout pattern)
   # Prevents false positive match on "timeout" substring
   - sdk_patterns: ["CircuitBreakerError"]
@@ -16,10 +18,19 @@ error_mappings:
     kernel_error: ProviderUnavailableError
     retryable: false
 
-  - sdk_patterns: ["AuthenticationError", "InvalidTokenError", "PermissionDeniedError"]
-    string_patterns: ["401", "403", "unauthorized", "permission denied"]
+  # 403 first: AccessDeniedError is an AuthenticationError subclass, so callers that
+  # catch authentication failures still catch it, but it stays distinguishable.
+  - sdk_patterns: ["PermissionDeniedError", "AccessDeniedError"]
+    string_patterns: ["403", "permission denied"]
+    kernel_error: AccessDeniedError
+    retryable: false
+    status_code: 403
+
+  - sdk_patterns: ["AuthenticationError", "InvalidTokenError"]
+    string_patterns: ["401", "unauthorized"]
     kernel_error: AuthenticationError
     retryable: false
+    status_code: 401
 
   - sdk_patterns: ["RateLimitError"]
     string_patterns: ["429", "rate limit"]
@@ -27,6 +38,7 @@ error_mappings:
     retryable: true
     extract_retry_after: true
     overloaded: true
+    status_code: 429
 
   - sdk_patterns: ["QuotaExceededError"]
     string_patterns: ["quota exceeded", "billing"]
@@ -61,16 +73,20 @@ error_mappings:
     string_patterns: ["model not found", "404"]
     kernel_error: NotFoundError
     retryable: false
+    status_code: 404
 
   # P1: Context/token limit errors
   # SDK returns CAPIError: 400 for prompt length violations
   # Example: "prompt is too long: 208468 tokens > 200000 maximum"
   # NOTE: CAPIError removed from sdk_patterns to avoid shadowing image validation errors.
   # Context length CAPIErrors are caught by string_patterns instead.
+  # leading_phrases: "Error: 429 prompt is too long" is a context error, not a rate limit.
   - sdk_patterns: ["ContextLengthError"]
     string_patterns: ["413", "token count", "exceeds the limit", "context length", "too many tokens", "prompt is too long", "tokens >", "> maximum"]
+    leading_phrases: ["prompt is too long", "context length"]
     kernel_error: ContextLengthError
     retryable: false
+    phrase_before_status: true
 
   # P2: Stream interruption errors
   - sdk_patterns: ["StreamError"]
@@ -96,8 +112,12 @@ error_mappings:
   # effort '<value>' is not supported for model '<model>'."); SDK v1.0.35
   # (bundled CLI 1.0.112) rejects at session.create ("Model '<model>' does not
   # support reasoning effort configuration"). Both map to ConfigurationError.
+  # "exceeds the advertised maximum": the runtime rejects a per-session
+  # max_output_tokens override below its own floor for the model (live:
+  # claude-haiku-4.5 with a cap under 8192 -> "Output token limit 8192 exceeds
+  # the advertised maximum of N tokens"). The caller's setting is the cause.
   - sdk_patterns: ["ConfigurationError"]
-    string_patterns: ["does not support", "is not supported for model", "configuration error", "not configured"]
+    string_patterns: ["does not support", "is not supported for model", "configuration error", "not configured", "exceeds the advertised maximum"]
     kernel_error: ConfigurationError
     retryable: false
     # Context extraction for better debugging

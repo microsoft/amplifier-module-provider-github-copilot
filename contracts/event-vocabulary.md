@@ -1,11 +1,12 @@
 # Contract: Event Vocabulary
 
 ## Version
-- **Current:** 1.4
+- **Current:** 1.5
 - **Module Reference:** amplifier_module_provider_github_copilot/streaming.py
 - **Correction:** 2026-03-15 — Removed erroneous `src/` prefix
 - **Amendment:** 2026-04-13 — Added Bridge:MUST:3 (BRIDGE event data flattening requirement)
 - **Amendment:** 2026-06-21 — SDK v1.0.2 added three `session.*` events (`session.todos_changed`, `session.binary_asset`, `session.canvas.closed`), all DROP. Added `Drop:MUST:3`: `session.binary_asset` carries a base64 `data` payload and emits a metadata-only (`asset_id`/`mime_type`/`byte_length`) DEBUG tripwire in `translate_event` — the implementation MUST NOT read the `data` bytes nor log/serialize the whole payload (enforced by `tests/test_event_classifications.py::TestBinaryAssetTripwire`).
+- **Amendment:** 2026-12-06 — A missing or empty `events.yaml` raises ConfigurationError (Config:MUST:1); an empty config would classify every event as unknown.
 - **Config:** amplifier_module_provider_github_copilot/config/events.yaml
 - **Status:** Specification
 
@@ -299,6 +300,12 @@ finish_reason_map:
 |--------|--------|
 | `event-vocabulary:Consume:MUST:1` | CONSUME events processed internally |
 | `event-vocabulary:classification:system_notification:MUST:1` | system_notification classified as CONSUME |
+
+### Config
+
+| Anchor | Clause |
+|--------|--------|
+| `event-vocabulary:Config:MUST:1` | If events.yaml is absent from `config/data/` or is an empty document, loading raises ConfigurationError |
 
 ### Drop
 

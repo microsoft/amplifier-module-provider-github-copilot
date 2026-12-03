@@ -11,6 +11,7 @@ Contract: behaviors:Logging:SHOULD:1 — fallback paths log debug messages
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 # ---------------------------------------------------------------------------
@@ -50,26 +51,38 @@ class TestImportlibResourcesFallback:
         # Clean up cache after test
         _load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
-    def test_importlib_failure_with_yaml_error_falls_back_gracefully(self) -> None:
-        """importlib failure with broken file path returns empty ErrorConfig.
+    def test_empty_config_file_raises(self, tmp_path: Path) -> None:
+        """An empty errors.yaml fails loudly. Contract: error-hierarchy:config:MUST:5"""
+        import pytest
 
-        Contract: error-hierarchy:config:SHOULD:1 — Missing config falls back gracefully
-        Lines 177-183 in error_translation.py — fallback path, path doesn't exist
-        """
         from amplifier_module_provider_github_copilot.error_translation import (
-            ErrorConfig,
+            ConfigurationError,
+            load_error_config,
+        )
+
+        empty = tmp_path / "errors.yaml"
+        empty.write_text("", encoding="utf-8")
+
+        with pytest.raises(ConfigurationError, match="empty"):
+            load_error_config(config_path=empty)
+
+    def test_missing_config_file_raises(self) -> None:
+        """A missing errors.yaml fails loudly; an empty config maps every error to the default.
+
+        Contract: error-hierarchy:config:MUST:5
+        """
+        import pytest
+
+        from amplifier_module_provider_github_copilot.error_translation import (
+            ConfigurationError,
             _load_error_config_cached,  # pyright: ignore[reportPrivateUsage]
             load_error_config,
         )
 
         _load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
-        # Pass a nonexistent path directly — no class-wide patch needed
-        nonexistent_path = "/nonexistent_12345_config/errors.yaml"
-        config = load_error_config(config_path=nonexistent_path)
-
-        # Should return default empty config gracefully
-        assert isinstance(config, ErrorConfig)
+        with pytest.raises(ConfigurationError, match="not found"):
+            load_error_config(config_path="/nonexistent_12345_config/errors.yaml")
         _load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]
 
 

@@ -190,26 +190,13 @@ def deny_permission_request(request: Any) -> Any:
 
 
 def _load_error_config_once() -> Any:
-    """Load error config with fallback path resolution.
-
-    Delegates to load_error_config() which handles:
-    - importlib.resources loading (installed wheel)
-    - File path fallback (dev/test)
-    - context_extraction parsing
+    """Load the bundled error config; a missing or broken file raises.
 
     Returns ErrorConfig at runtime; typed as Any to avoid module-level domain import.
     """
-    from ..error_translation import ErrorConfig, load_error_config
+    from ..error_translation import load_error_config
 
-    # Delegate to unified load_error_config() which handles both
-    # importlib.resources and file path scenarios with proper context_extraction
-    try:
-        return load_error_config()  # None = use importlib.resources or fallback
-    except Exception as e:
-        from ..security_redaction import redact_sensitive_text
-
-        logger.warning("Failed to load error config: %s", redact_sensitive_text(e))
-        return ErrorConfig()
+    return load_error_config()
 
 
 def _resolve_token() -> str | None:
