@@ -1288,9 +1288,10 @@ class TestFirstCompletionWarmsModelMetadata:
         provider = self._provider(client)
 
         task = asyncio.create_task(provider.complete(_create_mock_request("claude-haiku-5.5")))
-        await client.started.wait()
+        # Bounded: if the warm never starts, fail instead of hanging the suite.
+        await asyncio.wait_for(client.started.wait(), timeout=5)
         task.cancel()
 
         with pytest.raises(AbortError):
-            await task
+            await asyncio.wait_for(task, timeout=5)
         assert provider._model_metadata_attempted is False

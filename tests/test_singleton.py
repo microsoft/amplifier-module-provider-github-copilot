@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Generator
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -27,18 +28,27 @@ from amplifier_module_provider_github_copilot.config._sdk_protection import (
 from amplifier_module_provider_github_copilot.sdk_adapter.client import CopilotClientWrapper
 
 
+def _client(m: Any) -> Any:
+    """The client registered for ambient (no configured token) auth, if any."""
+    entry = m._shared_clients.get(None)
+    return entry.client if entry else None
+
+
+def _refcount(m: Any) -> int:
+    entry = m._shared_clients.get(None)
+    return entry.refcount if entry else 0
+
+
 @pytest.fixture(autouse=False)
 def reset_singleton() -> Generator[None, None, None]:
     """Reset module-level singleton state before and after each test."""
     import amplifier_module_provider_github_copilot as provider_module
 
-    provider_module._shared_client = None
-    provider_module._shared_client_refcount = 0
+    provider_module._shared_clients.clear()
 
     yield
 
-    provider_module._shared_client = None
-    provider_module._shared_client_refcount = 0
+    provider_module._shared_clients.clear()
 
 
 @pytest.fixture(autouse=False)
@@ -46,8 +56,7 @@ def reset_singleton_mp(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reset module-level singleton state via monkeypatch (auto-restored)."""
     import amplifier_module_provider_github_copilot as provider_module
 
-    monkeypatch.setattr(provider_module, "_shared_client", None)
-    monkeypatch.setattr(provider_module, "_shared_client_refcount", 0)
+    monkeypatch.setattr(provider_module, "_shared_clients", {})
 
 
 # ============================================================================
@@ -67,8 +76,8 @@ class TestSingletonLifecycle:
         """
         import amplifier_module_provider_github_copilot as provider_module
 
-        assert provider_module._shared_client is None
-        assert provider_module._shared_client_refcount == 0
+        assert _client(provider_module) is None
+        assert _refcount(provider_module) == 0
 
         # Mock CopilotClientWrapper using patch with full path (reliable for async)
         mock_client = MagicMock(spec=CopilotClientWrapper)
@@ -80,8 +89,8 @@ class TestSingletonLifecycle:
             client = await provider_module._acquire_shared_client()
 
             assert client is mock_client
-            assert provider_module._shared_client is mock_client
-            assert provider_module._shared_client_refcount == 1
+            assert _client(provider_module) is mock_client
+            assert _refcount(provider_module) == 1
 
     @pytest.mark.asyncio
     async def test_acquire_reuses_client_on_second_call(self) -> None:
@@ -102,7 +111,7 @@ class TestSingletonLifecycle:
             client2 = await provider_module._acquire_shared_client()
 
             assert client1 is client2
-            assert provider_module._shared_client_refcount == 2
+            assert _refcount(provider_module) == 2
             # CopilotClientWrapper should only be created once
             assert mock_wrapper_cls.call_count == 1
 
@@ -122,13 +131,13 @@ class TestSingletonLifecycle:
             "amplifier_module_provider_github_copilot.CopilotClientWrapper", mock_wrapper_cls
         ):
             await provider_module._acquire_shared_client()
-            assert provider_module._shared_client_refcount == 1
+            assert _refcount(provider_module) == 1
 
             await provider_module._acquire_shared_client()
-            assert provider_module._shared_client_refcount == 2
+            assert _refcount(provider_module) == 2
 
             await provider_module._acquire_shared_client()
-            assert provider_module._shared_client_refcount == 3
+            assert _refcount(provider_module) == 3
 
     @pytest.mark.asyncio
     async def test_refcount_decrements_on_release(self) -> None:
@@ -148,13 +157,13 @@ class TestSingletonLifecycle:
         ):
             await provider_module._acquire_shared_client()
             await provider_module._acquire_shared_client()
-            assert provider_module._shared_client_refcount == 2
+            assert _refcount(provider_module) == 2
 
-            await provider_module._release_shared_client()
-            assert provider_module._shared_client_refcount == 1
+            await provider_module._release_shared_client(mock_client)
+            assert _refcount(provider_module) == 1
 
-            await provider_module._release_shared_client()
-            assert provider_module._shared_client_refcount == 0
+            await provider_module._release_shared_client(mock_client)
+            assert _refcount(provider_module) == 0
 
     @pytest.mark.asyncio
     async def test_client_closed_only_on_last_release(self) -> None:
@@ -176,14 +185,14 @@ class TestSingletonLifecycle:
             await provider_module._acquire_shared_client()
 
             # First release - client should NOT be closed
-            await provider_module._release_shared_client()
+            await provider_module._release_shared_client(mock_client)
             mock_client.close.assert_not_called()
-            assert provider_module._shared_client is mock_client
+            assert _client(provider_module) is mock_client
 
             # Second release - client SHOULD be closed
-            await provider_module._release_shared_client()
+            await provider_module._release_shared_client(mock_client)
             mock_client.close.assert_called_once()
-            assert provider_module._shared_client is None
+            assert _client(provider_module) is None
 
     @pytest.mark.asyncio
     async def test_negative_refcount_impossible(self) -> None:
@@ -205,11 +214,11 @@ class TestSingletonLifecycle:
             await provider_module._acquire_shared_client()
 
             # Release 3 times (more than acquired)
-            await provider_module._release_shared_client()
-            await provider_module._release_shared_client()
-            await provider_module._release_shared_client()
+            await provider_module._release_shared_client(mock_client)
+            await provider_module._release_shared_client(mock_client)
+            await provider_module._release_shared_client(mock_client)
 
-            assert provider_module._shared_client_refcount == 0
+            assert _refcount(provider_module) == 0
 
 
 # ============================================================================
@@ -275,15 +284,15 @@ class TestHealthCheck:
             assert client1 is unhealthy_client
 
             # Release to simulate usage cycle
-            await provider_module._release_shared_client()
+            await provider_module._release_shared_client(unhealthy_client)
 
             # Mark as unhealthy (simulating client failure)
             unhealthy_client.is_healthy.return_value = False
 
             # Next acquire should detect unhealthy and replace
-            # Set shared state to trigger replacement logic
-            provider_module._shared_client = unhealthy_client
-            provider_module._shared_client_refcount = 0
+            provider_module._shared_clients[None] = provider_module._SharedEntry(
+                unhealthy_client, 0
+            )
 
             client2 = await provider_module._acquire_shared_client()
 
@@ -576,8 +585,8 @@ class TestMountIntegration:
             assert inspect.iscoroutinefunction(cleanup2)
 
             # Both should use the same client
-            assert provider_module._shared_client is mock_client
-            assert provider_module._shared_client_refcount == 2
+            assert _client(provider_module) is mock_client
+            assert _refcount(provider_module) == 2
 
             # CopilotClientWrapper only created once
             assert mock_wrapper_cls.call_count == 1
@@ -626,8 +635,8 @@ class TestConcurrentAccess:
             assert inspect.iscoroutinefunction(results[1])
 
             # Both should use the same client
-            assert provider_module._shared_client is mock_client
-            assert provider_module._shared_client_refcount == 2
+            assert _client(provider_module) is mock_client
+            assert _refcount(provider_module) == 2
 
             # CopilotClientWrapper only created once despite concurrent calls
             assert mock_wrapper_cls.call_count == 1
@@ -645,15 +654,13 @@ class TestAcquireSharedClientFailurePaths:
     def reset_state(self) -> Generator[None, None, None]:
         import amplifier_module_provider_github_copilot as m
 
-        m._shared_client = None
-        m._shared_client_refcount = 0
+        m._shared_clients.clear()
         yield
-        m._shared_client = None
-        m._shared_client_refcount = 0
+        m._shared_clients.clear()
 
     @pytest.mark.asyncio
     async def test_wrapper_creation_failure_clears_state(self) -> None:
-        """L144-148: CopilotClientWrapper() raising clears _shared_client to None.
+        """L144-148: CopilotClientWrapper() raising leaves no registry entry.
 
         Contract: provider-protocol:complete:MUST:1
         """
@@ -667,8 +674,7 @@ class TestAcquireSharedClientFailurePaths:
                 await m._acquire_shared_client()
 
         # After failure, state must be clean
-        assert m._shared_client is None
-        assert m._shared_client_refcount == 0
+        assert m._shared_clients == {}
 
     @pytest.mark.asyncio
     async def test_unhealthy_client_close_error_logged_not_raised(self) -> None:
@@ -683,8 +689,7 @@ class TestAcquireSharedClientFailurePaths:
         unhealthy_client.is_healthy.return_value = False
         unhealthy_client.close = AsyncMock(side_effect=RuntimeError("close failed"))
 
-        m._shared_client = unhealthy_client
-        m._shared_client_refcount = 0
+        m._shared_clients[None] = m._SharedEntry(unhealthy_client, 0)
 
         # Replacement client
         healthy_client = MagicMock(spec=CopilotClientWrapper)
@@ -698,7 +703,7 @@ class TestAcquireSharedClientFailurePaths:
             result = await m._acquire_shared_client()
 
         assert result is healthy_client
-        assert m._shared_client is healthy_client
+        assert _client(m) is healthy_client
 
 
 class TestReleaseSharedClientClosureErrors:
@@ -708,11 +713,9 @@ class TestReleaseSharedClientClosureErrors:
     def reset_state(self) -> Generator[None, None, None]:
         import amplifier_module_provider_github_copilot as m
 
-        m._shared_client = None
-        m._shared_client_refcount = 0
+        m._shared_clients.clear()
         yield
-        m._shared_client = None
-        m._shared_client_refcount = 0
+        m._shared_clients.clear()
 
     @pytest.mark.asyncio
     async def test_close_error_on_last_release_is_swallowed(self) -> None:
@@ -724,14 +727,13 @@ class TestReleaseSharedClientClosureErrors:
 
         client = MagicMock(spec=CopilotClientWrapper)
         client.close = AsyncMock(side_effect=OSError("close failed"))
-        m._shared_client = client
-        m._shared_client_refcount = 1
+        m._shared_clients[None] = m._SharedEntry(client, 1)
 
         # Should not raise despite close() failure
-        await m._release_shared_client()
+        await m._release_shared_client(client)
 
         # Client must be cleared regardless
-        assert m._shared_client is None
+        assert _client(m) is None
 
 
 class TestMountExceptionPaths:
@@ -741,8 +743,7 @@ class TestMountExceptionPaths:
     def reset_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import amplifier_module_provider_github_copilot as m
 
-        monkeypatch.setattr(m, "_shared_client", None)
-        monkeypatch.setattr(m, "_shared_client_refcount", 0)
+        monkeypatch.setattr(m, "_shared_clients", {})
 
     @pytest.mark.asyncio
     async def test_mount_acquire_timeout_raises(self) -> None:
@@ -884,7 +885,7 @@ class TestSessionIsolation:
             cleanup1 = await provider_module.mount(mock_coordinator1)
             cleanup2 = await provider_module.mount(mock_coordinator2)
 
-            assert provider_module._shared_client_refcount == 2
+            assert _refcount(provider_module) == 2
 
             # Cleanup first session
             # Contract: provider-protocol:mount:MUST:2
@@ -893,8 +894,8 @@ class TestSessionIsolation:
             await cleanup1()
 
             # Client should still be alive (refcount > 0)
-            assert provider_module._shared_client is mock_client
-            assert provider_module._shared_client_refcount == 1
+            assert _client(provider_module) is mock_client
+            assert _refcount(provider_module) == 1
             mock_client.close.assert_not_called()
 
             # Second session cleanup releases last reference
@@ -904,7 +905,7 @@ class TestSessionIsolation:
             await cleanup2()
 
             # Now client should be closed
-            assert provider_module._shared_client_refcount == 0
+            assert _refcount(provider_module) == 0
             mock_client.close.assert_called_once()
 
     @pytest.mark.asyncio
@@ -941,6 +942,38 @@ class TestSessionIsolation:
         assert provider1._pending_emit_tasks is not provider2._pending_emit_tasks
 
     @pytest.mark.asyncio
+    async def test_repeated_cleanup_does_not_release_another_mounts_reference(self) -> None:
+        """A second cleanup() call of one mount must not close a client another mount uses.
+
+        Contract: provider-protocol:mount:MUST:7
+        """
+        import amplifier_module_provider_github_copilot as provider_module
+
+        coordinators = []
+        for _ in range(2):
+            coordinator = MagicMock(spec=ModuleCoordinator)
+            coordinator.mount = AsyncMock()
+            coordinators.append(coordinator)
+
+        mock_client = MagicMock(spec=CopilotClientWrapper)
+        mock_client.is_healthy.return_value = True
+        mock_client.close = AsyncMock()
+
+        with patch(
+            "amplifier_module_provider_github_copilot.CopilotClientWrapper",
+            return_value=mock_client,
+        ):
+            cleanup1 = await provider_module.mount(coordinators[0])
+            await provider_module.mount(coordinators[1])
+            assert cleanup1 is not None
+
+            await cleanup1()
+            await cleanup1()
+
+            assert _refcount(provider_module) == 1
+            mock_client.close.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_idempotent_cleanup_calls_safe(self) -> None:
         """Calling cleanup() multiple times on same session is safe.
 
@@ -966,11 +999,135 @@ class TestSessionIsolation:
 
             # First cleanup
             await cleanup()
-            assert provider_module._shared_client_refcount == 0
+            assert _refcount(provider_module) == 0
 
             # Redundant cleanups should be safe (no negative refcount)
             await cleanup()
             await cleanup()
 
             # Refcount should never go negative
-            assert provider_module._shared_client_refcount == 0
+            assert _refcount(provider_module) == 0
+
+
+# ============================================================================
+# Test: the shared-client reference is released on every exit
+# ============================================================================
+
+
+def _catalog_client(started: asyncio.Event, *, stall: bool) -> Any:
+    """A mock client whose model catalog can stall; close() marks it unhealthy."""
+    from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+
+    class Client(MockCopilotClientWrapper):
+        async def list_models(self) -> list[Any]:
+            started.set()
+            if stall:
+                await asyncio.sleep(3600)
+            return []
+
+    return Client()
+
+
+def _coordinator(mount: Any = None) -> Any:
+    coordinator = MagicMock(spec=ModuleCoordinator)
+    coordinator.mount = mount or AsyncMock()
+    return coordinator
+
+
+@pytest.mark.usefixtures("reset_singleton_mp")
+class TestSharedClientReleasedOnEveryExit:
+    """Contract: provider-protocol:mount:MUST:7
+
+    One reference per mount, released once however mount() or cleanup() ends;
+    the last release stops the client.
+    """
+
+    @pytest.mark.asyncio
+    async def test_mount_cancelled_while_warming_releases_the_client(self) -> None:
+        import amplifier_module_provider_github_copilot as pkg
+
+        started = asyncio.Event()
+        client = _catalog_client(started, stall=True)
+        with patch.object(pkg, "CopilotClientWrapper", return_value=client):
+            task = asyncio.create_task(pkg.mount(_coordinator()))
+            await asyncio.wait_for(started.wait(), 5)
+            assert _refcount(pkg) == 1
+            task.cancel()
+            with pytest.raises((asyncio.CancelledError, pkg.AbortError)):
+                await task
+
+        assert _refcount(pkg) == 0
+        assert not client.is_healthy()
+
+    @pytest.mark.asyncio
+    async def test_mount_cancelled_while_mounting_releases_the_client(self) -> None:
+        import amplifier_module_provider_github_copilot as pkg
+
+        entered = asyncio.Event()
+
+        async def stuck_mount(*_args: Any, **_kwargs: Any) -> None:
+            entered.set()
+            await asyncio.sleep(3600)
+
+        client = _catalog_client(asyncio.Event(), stall=False)
+        with patch.object(pkg, "CopilotClientWrapper", return_value=client):
+            task = asyncio.create_task(pkg.mount(_coordinator(stuck_mount)))
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert _refcount(pkg) == 0
+        assert not client.is_healthy()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["cancel_emit_tasks", "cancel_prewarm"])
+    async def test_cleanup_that_raises_still_releases_the_client(self, failing: str) -> None:
+        import amplifier_module_provider_github_copilot as pkg
+
+        coordinator = _coordinator()
+        client = _catalog_client(asyncio.Event(), stall=False)
+        boom = AsyncMock(side_effect=RuntimeError("teardown failed"))
+        with patch.object(pkg, "CopilotClientWrapper", return_value=client):
+            cleanup = await pkg.mount(coordinator)
+            assert cleanup is not None
+            assert _refcount(pkg) == 1
+            provider = coordinator.mount.call_args[0][1]
+            target, name = (
+                (provider, "cancel_emit_tasks")
+                if failing == "cancel_emit_tasks"
+                else (pkg, "_cancel_prewarm_task")
+            )
+            with patch.object(target, name, boom):
+                with pytest.raises(RuntimeError, match="teardown failed"):
+                    await cleanup()
+
+        assert _refcount(pkg) == 0
+        assert not client.is_healthy()
+
+    @pytest.mark.asyncio
+    async def test_acquire_cancelled_while_replacing_an_unhealthy_client(self) -> None:
+        import amplifier_module_provider_github_copilot as pkg
+        from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+
+        closing = asyncio.Event()
+
+        class StuckOnClose(MockCopilotClientWrapper):
+            def is_healthy(self) -> bool:
+                return False
+
+            async def close(self) -> None:
+                closing.set()
+                await asyncio.sleep(3600)
+
+        pkg._shared_clients[None] = pkg._SharedEntry(cast(Any, StuckOnClose()), 1)
+        fresh = MockCopilotClientWrapper()
+        with patch.object(pkg, "CopilotClientWrapper", return_value=fresh):
+            task = asyncio.create_task(pkg._acquire_shared_client())
+            await asyncio.wait_for(closing.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert _refcount(pkg) == 0
+        assert not fresh.is_healthy()

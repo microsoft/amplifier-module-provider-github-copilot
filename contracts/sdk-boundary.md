@@ -684,6 +684,7 @@ and turns red if the live SDK surface drifts.
 | `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts the token as `github={"token": ...}` on its keyword-only constructor. |
 | `sdk-boundary:Auth:MUST:2` | Token resolution follows SDK priority order; empty string treated as absent |
 | `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as `github={"token": ...}` to CopilotClient (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:4` | A `github_token` in provider config is bound to that provider instance's client (including the disposable constructor path) and wins over environment tokens; the provider MUST NOT write it into `os.environ`. |
 | `sdk-boundary:Events:MUST:1` | Provider uses session.on() + session.send(prompt, attachments=...) pattern |
 | `sdk-boundary:Send:MUST:1` | session.send(prompt: str, attachments=...) replaces send({"prompt":...}) |
 | `sdk-boundary:Models:MUST:1` | SDK `CopilotClient.rpc.models.list(ModelsListRequest())` returns typed models with explicit `capabilities.limits.max_output_tokens` |
@@ -929,6 +930,7 @@ The provider MUST resolve auth tokens from environment variables in the official
 4. **MUST** pass an explicitly-resolved token as `github={"token": ...}` to `CopilotClient`
 5. **MUST NOT** silently ignore an explicit token under any circumstance, including when `SKIP_SDK_CHECK` is set
 6. **MUST NOT** fall through to default/ambient SDK authentication when an explicit token is present but cannot be applied
+7. **MUST** bind a `github_token` from provider config to the instance's own client, taking precedence over the environment scan, and **MUST NOT** mutate `os.environ` (a second instance with a different token must not inherit it)
 
 ### Rationale
 
@@ -943,6 +945,7 @@ The provider MUST resolve auth tokens from environment variables in the official
 | `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts the token as `github={"token": ...}` on its keyword-only constructor. |
 | `sdk-boundary:Auth:MUST:2` | Token resolution follows SDK priority order; empty string treated as absent |
 | `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as `github={"token": ...}` to CopilotClient (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:4` | A `github_token` in provider config is bound to that provider instance's client (including the disposable constructor path) and wins over environment tokens; the provider MUST NOT write it into `os.environ`. |
 
 ---
 

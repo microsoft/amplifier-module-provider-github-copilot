@@ -139,6 +139,88 @@ class TestMountFunction:
         assert callable(cleanup)
         assert inspect.iscoroutinefunction(cleanup)
 
+    @pytest.mark.asyncio
+    async def test_mount_loads_model_limits_before_the_first_turn(self) -> None:
+        """A cold process reports the configured tier's budget from get_info() at mount."""
+        # Contract: provider-protocol:mount:MUST:8
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from amplifier_core import ModuleCoordinator
+
+        import amplifier_module_provider_github_copilot as pkg
+        from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+        from tests.test_models import make_sdk_model_info
+
+        sonnet = make_sdk_model_info(
+            model_id="claude-sonnet-5.5",
+            context_window=1_000_000,
+            max_prompt_tokens=936_000,
+            billing_context_max=200_000,
+            billing_long_context_max=936_000,
+        )
+        client = MockCopilotClientWrapper(model_list=[sonnet])
+        coordinator = MagicMock(spec=ModuleCoordinator)
+        coordinator.mount = AsyncMock()
+
+        with patch.object(pkg, "_acquire_shared_client", AsyncMock(return_value=client)):
+            await pkg.mount(
+                coordinator,
+                {"default_model": "claude-sonnet-5.5", "enable_long_context": True},
+            )
+
+        provider = coordinator.mount.call_args[0][1]
+        assert provider.get_info().defaults["context_window"] == 936_000
+
+    @pytest.mark.asyncio
+    async def test_stalled_catalog_does_not_block_mount(self) -> None:
+        # Contract: provider-protocol:mount:MUST:8
+        import asyncio
+        from typing import Any
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from amplifier_core import ModuleCoordinator
+
+        import amplifier_module_provider_github_copilot as pkg
+        from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+
+        class StalledCatalog(MockCopilotClientWrapper):
+            async def list_models(self) -> list[Any]:
+                await asyncio.sleep(3600)
+                return []
+
+        coordinator = MagicMock(spec=ModuleCoordinator)
+        coordinator.mount = AsyncMock()
+
+        with (
+            patch.object(pkg, "_acquire_shared_client", AsyncMock(return_value=StalledCatalog())),
+            patch.object(pkg, "_MOUNT_WARM_TIMEOUT_SECONDS", 0.05),
+        ):
+            cleanup = await asyncio.wait_for(pkg.mount(coordinator), timeout=5)
+
+        assert callable(cleanup)
+
+    @pytest.mark.asyncio
+    async def test_failed_mount_warm_leaves_the_first_completion_a_retry(self) -> None:
+        # Contract: provider-protocol:mount:MUST:8
+        from typing import Any, cast
+        from unittest.mock import AsyncMock, patch
+
+        from amplifier_module_provider_github_copilot import provider as provider_module
+        from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+
+        provider = provider_module.GitHubCopilotProvider(
+            config={},
+            client=cast(Any, MockCopilotClientWrapper()),
+        )
+        fetch = AsyncMock(side_effect=[RuntimeError("catalog down"), ["model"]])
+        with patch.object(provider_module, "fetch_models", fetch):
+            await provider.warm_model_metadata(1.0, at_mount=True)
+            await provider.warm_model_metadata(1.0)
+            await provider.warm_model_metadata(1.0)
+
+        assert fetch.await_count == 2
+        assert provider._copilot_models_cache == ["model"]  # pyright: ignore[reportPrivateUsage]
+
 
 def test_package_has_version() -> None:
     """Verify package exposes __version__.

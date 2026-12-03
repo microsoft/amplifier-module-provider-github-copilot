@@ -287,6 +287,7 @@ class CopilotClientWrapper:
         *,
         sdk_client: Any = None,
         provider_paths: Any = None,
+        token: str | None = None,
         _translate_error: Any = None,
         _safe_log: Any = None,
     ) -> None:
@@ -294,6 +295,9 @@ class CopilotClientWrapper:
 
         Args:
             sdk_client: Pre-existing SDK client (injected for testing).
+            token: Credential bound to this wrapper. When set it is used instead
+                of the environment scan, so each provider instance keeps its own
+                credential. Contract: sdk-boundary:Auth:MUST:4.
             provider_paths: Optional `ProviderPaths` to inject; bypasses env
                 resolution. Contract: filesystem-layout:Isolation:MUST:3.
             _translate_error: Error translation callable (exc, config) -> Exception.
@@ -308,6 +312,7 @@ class CopilotClientWrapper:
         self._pending_start: _PendingStart | None = None
         self._error_config: Any = None
         self._provider_paths: Any = provider_paths
+        self._token: str | None = token or None
         # Lock prevents race conditions on lazy init
         self._client_lock: asyncio.Lock = asyncio.Lock()
         # Typed RPC lacks CopilotClient.list_models()'s per-client cache/lock.
@@ -425,7 +430,7 @@ class CopilotClientWrapper:
                     CopilotClient if CopilotClient is not None else _imports.CopilotClient
                 )
 
-                token = _resolve_token()
+                token = self._token or _resolve_token()
                 log_level = _resolve_sdk_log_level()
 
                 # filesystem-layout:Isolation:MUST:3 — injected ProviderPaths win.
@@ -472,7 +477,11 @@ class CopilotClientWrapper:
                 # Keep the candidate private until start() installs the SDK RPC.
                 # Concurrent callers must wait on _client_lock, not use a client
                 # whose subprocess/transport is still starting.
-                candidate = sdk_client_cls(**client_kwargs)
+                # The constructor resolves the runtime and, on a cold cache,
+                # downloads it synchronously; keep that off the event loop.
+                candidate = await asyncio.to_thread(sdk_client_cls, **client_kwargs)
+                if self._stopped:
+                    raise RuntimeError("Copilot client has been stopped")
 
                 logger.debug("[CLIENT] CopilotClient created for %s", caller)
 

@@ -45,9 +45,9 @@ amplifier_module_provider_github_copilot/
 
 All `microsoft-copilot-sdk` imports are quarantined in `sdk_adapter/_imports.py`. Domain code never imports SDK types directly. This isolates the codebase from SDK version changes.
 
-### SDK Client Singleton
+### SDK Client Registry
 
-All provider instances share a single `CopilotClientWrapper`. The singleton is created on first `mount()` and released when the last mounted instance is cleaned up, ensuring efficient shared resource management across concurrent sub-agents.
+Provider instances that use the same credential share one `CopilotClientWrapper`; an instance configured with a different `github_token` gets its own. Each client is created on first `mount()` for its credential and released when the last instance using it is cleaned up, ensuring efficient shared resource management across concurrent sub-agents. The registry is keyed by a hash of the token, never the token.
 
 Governed by: `config/_sdk_protection.py` (singleton policy), `sdk_adapter/client.py`
 

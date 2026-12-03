@@ -225,6 +225,18 @@ def _parse_raw_flag(value: Any) -> bool:
     return bool(value)
 
 
+def config_github_token(config: dict[str, Any]) -> str | None:
+    """Return the instance's own configured credential, or None for ambient auth.
+
+    Contract: sdk-boundary:Auth:MUST:4
+    """
+    token = config.get("github_token")
+    if not token:
+        return None
+    text = str(token).strip()
+    return text or None
+
+
 def _config_int(value: Any, default: int) -> int:
     """Safely coerce a config value to int, falling back to default on error.
 
@@ -540,7 +552,11 @@ class GitHubCopilotProvider:
             self.config.get("model_filters", {"latest_per_family": True, "hide_dated": True})
         )
         self.coordinator = coordinator
-        self._client = client if client is not None else CopilotClientWrapper()
+        self._client = (
+            client
+            if client is not None
+            else CopilotClientWrapper(token=config_github_token(self.config))
+        )
         self._provider_config = load_models_config()
         # Parse raw flag once at init — avoids bool("false")==True footgun at call time
         self._raw: bool = _parse_raw_flag(self.config.get("raw", False))
@@ -564,7 +580,7 @@ class GitHubCopilotProvider:
         # _lookup_copilot_model_info() call or the first completion. None means
         # "never populated"; an empty list means "looked up disk, nothing there".
         self._copilot_models_cache: list[CopilotModelInfo] | None = None
-        # One catalog attempt per instance (see _warm_model_metadata).
+        # One catalog attempt per instance (see warm_model_metadata).
         self._model_metadata_attempted = False
         # Contract: provider-protocol:complete:MUST:14
         # Provider-level reasoning_effort default, resolved lazily at call time
@@ -851,7 +867,7 @@ class GitHubCopilotProvider:
             self.config.get("timeout", self._provider_config.defaults["timeout"]),
         )
         timeout_seconds = None if configured_timeout is None else float(configured_timeout)
-        await self._warm_model_metadata(timeout_seconds)
+        await self.warm_model_metadata(timeout_seconds)
 
         # Create lifecycle context for observability (handles timing)
         # raw=self._raw passes per-instance flag parsed once in __init__
@@ -1174,17 +1190,21 @@ class GitHubCopilotProvider:
             )
         return delay_ms
 
-    async def _warm_model_metadata(self, timeout_seconds: float | None) -> None:
+    async def warm_model_metadata(
+        self, timeout_seconds: float | None, *, at_mount: bool = False
+    ) -> None:
         """Load per-model limits from the SDK catalog before the first inference.
 
         ``get_info()`` and the reasoning-effort gate read these limits
         synchronously, so they report generic fallbacks until something fills the
         in-memory cache. One attempt per provider instance, bounded by the
         completion timeout. A failure is non-fatal: the completion proceeds and
-        the existing disk/fallback lookup applies. ``list_models()`` stays a
-        fresh, cache-free probe.
+        the existing disk/fallback lookup applies. A failed mount-time attempt
+        does not use up the attempt: the first completion tries once more.
+        ``list_models()`` stays a fresh, cache-free probe.
 
         Contract: provider-protocol:complete:MUST:16
+        Contract: provider-protocol:mount:MUST:8 (also called from mount())
         """
         if self._model_metadata_attempted or self._copilot_models_cache:
             return
@@ -1200,6 +1220,7 @@ class GitHubCopilotProvider:
             from .security_redaction import redact_sensitive_text
 
             logger.debug("[PROVIDER] Model metadata unavailable: %s", redact_sensitive_text(exc))
+            self._model_metadata_attempted = not at_mount
             return
         if models:
             self._copilot_models_cache = models

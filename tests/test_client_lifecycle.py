@@ -149,6 +149,83 @@ class TestConcurrentSessionInit:
             # Client should only be initialized once despite 5 concurrent sessions
             assert init_count == 1
 
+    @pytest.mark.asyncio
+    async def test_slow_client_construction_does_not_block_event_loop(self) -> None:
+        """The SDK constructor downloads the runtime on a cold cache (sync I/O)."""
+        import time
+
+        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
+            CopilotClientWrapper,
+        )
+
+        class SlowCopilotClient:
+            def __init__(self, **kwargs: Any) -> None:
+                time.sleep(0.4)
+
+            async def start(self) -> None:
+                pass
+
+            async def stop(self) -> None:
+                pass
+
+        ticks: list[float] = []
+
+        async def heartbeat() -> None:
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+
+        beat = asyncio.create_task(heartbeat())
+        await asyncio.sleep(0.05)
+        wrapper = CopilotClientWrapper()
+        with patch(
+            "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
+            SlowCopilotClient,
+        ):
+            await wrapper._ensure_client_initialized()
+        await asyncio.sleep(0.05)
+        beat.cancel()
+
+        assert max(b - a for a, b in zip(ticks, ticks[1:], strict=False)) < 0.2
+
+    @pytest.mark.asyncio
+    async def test_close_during_client_construction_never_starts_it(self) -> None:
+        """close() while the constructor runs off-loop must stop the init."""
+        import threading
+
+        from amplifier_core.llm_errors import ProviderUnavailableError
+
+        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
+            CopilotClientWrapper,
+        )
+
+        gate = threading.Event()
+        started: list[str] = []
+
+        class GatedCopilotClient:
+            def __init__(self, **kwargs: Any) -> None:
+                gate.wait(5)
+
+            async def start(self) -> None:
+                started.append("start")
+
+            async def stop(self) -> None:
+                pass
+
+        wrapper = CopilotClientWrapper()
+        with patch(
+            "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
+            GatedCopilotClient,
+        ):
+            init = asyncio.create_task(wrapper._ensure_client_initialized())
+            await asyncio.sleep(0.1)
+            await wrapper.close()
+            gate.set()
+            with pytest.raises(ProviderUnavailableError, match="stopped"):
+                await init
+
+        assert started == []
+
 
 class TestTokenPriority:
     """AC-3: Token resolution follows 4-variable priority chain.
@@ -933,8 +1010,7 @@ class TestPrewarmSubprocess:
                 pass
 
         # Reset singleton state
-        provider_module._shared_client = None  # pyright: ignore[reportPrivateUsage]
-        provider_module._shared_client_refcount = 0  # pyright: ignore[reportPrivateUsage]
+        provider_module._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
 
         # Mock coordinator
         mock_coordinator = MagicMock(spec=_MockModuleCoordinator)
@@ -985,8 +1061,7 @@ class TestPrewarmSubprocess:
                     await cleanup()
         finally:
             # Reset singleton after test
-            provider_module._shared_client = None  # pyright: ignore[reportPrivateUsage]
-            provider_module._shared_client_refcount = 0  # pyright: ignore[reportPrivateUsage]
+            provider_module._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
     async def test_prewarm_race_uses_existing_client(
@@ -1057,12 +1132,10 @@ class TestPrewarmSubprocess:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """If coordinator.mount() raises, the in-flight prewarm task is
-        cancelled and the ``_prewarm_task`` module global is cleared.
+        """If coordinator.mount() raises, the in-flight prewarm task is cancelled.
 
-        Pre-fix behavior: the global was left referring to a scheduled task
-        that would run against a closing shared client, and subsequent
-        mount() calls would overwrite the leaked task without cancellation.
+        Pre-fix behavior: the task was left scheduled against a closing shared
+        client.
 
         Contract: sdk-protection:Subprocess:MUST:5
         """
@@ -1077,7 +1150,7 @@ class TestPrewarmSubprocess:
                 pass
 
             async def start(self) -> None:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(3600)
 
             async def prewarm(self) -> None:
                 pass
@@ -1088,9 +1161,18 @@ class TestPrewarmSubprocess:
             async def stop(self) -> None:
                 pass
 
-        provider_module._shared_client = None  # pyright: ignore[reportPrivateUsage]
-        provider_module._shared_client_refcount = 0  # pyright: ignore[reportPrivateUsage]
-        provider_module._prewarm_task = None  # pyright: ignore[reportPrivateUsage]
+        provider_module._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
+
+        seen: list[asyncio.Task[None] | None] = []
+        running_on_entry: list[bool] = []
+        real_cancel = provider_module._cancel_prewarm_task  # pyright: ignore[reportPrivateUsage]
+
+        async def spy_cancel(task: asyncio.Task[None] | None) -> None:
+            seen.append(task)
+            running_on_entry.append(task is not None and not task.done())
+            await real_cancel(task)
+
+        monkeypatch.setattr(provider_module, "_cancel_prewarm_task", spy_cancel)
 
         mock_coordinator = MagicMock(spec=_MockModuleCoordinator)
         mock_coordinator.mount = AsyncMock(side_effect=RuntimeError("mount kaboom"))
@@ -1121,16 +1203,82 @@ class TestPrewarmSubprocess:
                 with pytest.raises(RuntimeError, match="mount kaboom"):
                     await provider_module.mount(mock_coordinator, {})
 
-                # Behavioral assertion: the cleanup path on mount failure must
-                # clear the prewarm-task global — a stale Task here would leak
-                # across mount attempts (contract MUST:5).
-                assert provider_module._prewarm_task is None, (  # pyright: ignore[reportPrivateUsage]
-                    "Stale prewarm task left in module global after mount failure"
-                )
+                # The failure path must cancel this mount's prewarm task
+                # (contract MUST:5): a stale Task would run against a closing client.
+                assert len(seen) == 1 and seen[0] is not None
+                assert running_on_entry == [True], "Prewarm should still be in flight"
+                assert seen[0].cancelled(), "Prewarm task not cancelled after mount failure"
         finally:
-            provider_module._shared_client = None  # pyright: ignore[reportPrivateUsage]
-            provider_module._shared_client_refcount = 0  # pyright: ignore[reportPrivateUsage]
-            provider_module._prewarm_task = None  # pyright: ignore[reportPrivateUsage]
+            provider_module._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
+
+    @pytest.mark.asyncio
+    async def test_cleanup_cancels_only_its_own_prewarm(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two mounts (two credentials) each own a prewarm task; one mount's
+        cleanup must cancel its own and leave the other's running.
+
+        Contract: sdk-protection:Subprocess:MUST:5
+        """
+        from amplifier_core import ModuleCoordinator
+
+        import amplifier_module_provider_github_copilot as provider_module
+        from amplifier_module_provider_github_copilot.config._sdk_protection import (
+            SdkConfig,
+            SdkProtectionConfig,
+            SingletonConfig,
+        )
+        from tests.fixtures.sdk_mocks import MockCopilotClientWrapper
+
+        cancelled: list[str] = []
+        started = {"a": asyncio.Event(), "b": asyncio.Event()}
+
+        class PrewarmingClient(MockCopilotClientWrapper):
+            def __init__(self, name: str) -> None:
+                super().__init__()
+                self.name = name
+
+            async def prewarm(self) -> None:
+                started[self.name].set()
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    cancelled.append(self.name)
+                    raise
+
+        clients = {"a": PrewarmingClient("a"), "b": PrewarmingClient("b")}
+        monkeypatch.setattr(
+            provider_module,
+            "load_sdk_protection_config",
+            lambda: SdkProtectionConfig(
+                sdk=SdkConfig(
+                    prewarm_subprocess=True,
+                    log_level="none",
+                    log_level_env_var="COPILOT_SDK_LOG",
+                ),
+                singleton=SingletonConfig(lock_timeout_seconds=30.0),
+            ),
+        )
+
+        async def mount_with(name: str) -> Any:
+            coordinator = MagicMock(spec=ModuleCoordinator)
+            coordinator.mount = AsyncMock()
+            with patch.object(
+                provider_module, "_acquire_shared_client", AsyncMock(return_value=clients[name])
+            ):
+                return await provider_module.mount(coordinator, {})
+
+        cleanup_a = await mount_with("a")
+        cleanup_b = await mount_with("b")
+        await asyncio.wait_for(started["a"].wait(), timeout=5)
+        await asyncio.wait_for(started["b"].wait(), timeout=5)
+        try:
+            await cleanup_a()
+            assert cancelled == ["a"]
+        finally:
+            await cleanup_b()
+        assert cancelled == ["a", "b"]
 
     @pytest.mark.asyncio
     async def test_cancel_prewarm_task_does_not_raise_on_inner_exception(
@@ -1165,25 +1313,15 @@ class TestPrewarmSubprocess:
         # RuntimeError before we await it inside _cancel_prewarm_task. (If we
         # cancel before the task runs, CancelledError wins and the inner
         # except never fires.)
-        provider_module._prewarm_task = asyncio.create_task(failing_prewarm())  # pyright: ignore[reportPrivateUsage]
+        task = asyncio.create_task(failing_prewarm())
         await asyncio.sleep(0)
         # Let the task observe its own exception
         with contextlib.suppress(RuntimeError):
-            await provider_module._prewarm_task  # pyright: ignore[reportPrivateUsage]
-        # Reset the global to the now-completed task and exercise cancel path
-        # against an already-done task that raised. The function must not
-        # propagate the inner RuntimeError.
-        try:
-            with caplog.at_level(logging.WARNING):
-                await provider_module._cancel_prewarm_task()  # pyright: ignore[reportPrivateUsage]
-        finally:
-            provider_module._prewarm_task = None  # pyright: ignore[reportPrivateUsage]
-
-        # Module-global must be cleared regardless of the inner exception.
-        assert provider_module._prewarm_task is None, (  # pyright: ignore[reportPrivateUsage]
-            "_cancel_prewarm_task must clear the module global even when the "
-            "awaited task raised a non-CancelledError."
-        )
+            await task
+        # Exercise the cancel path against an already-done task that raised.
+        # The function must not propagate the inner RuntimeError.
+        with caplog.at_level(logging.WARNING):
+            await provider_module._cancel_prewarm_task(task)  # pyright: ignore[reportPrivateUsage]
 
     @pytest.mark.asyncio
     async def test_cancel_prewarm_task_suppresses_inner_exception_branch(
@@ -1202,7 +1340,6 @@ class TestPrewarmSubprocess:
 
           * _cancel_prewarm_task() returns without propagating the RuntimeError
           * the DEBUG suppression log record is emitted (proves the branch ran)
-          * _prewarm_task module global is cleared
 
         Contract: sdk-protection:Subprocess:MUST:5
         """
@@ -1219,25 +1356,15 @@ class TestPrewarmSubprocess:
             except asyncio.CancelledError as exc:
                 raise RuntimeError("cancel-converted-to-runtime-error") from exc
 
-        provider_module._prewarm_task = asyncio.create_task(cancel_to_runtime_error())  # pyright: ignore[reportPrivateUsage]
+        task = asyncio.create_task(cancel_to_runtime_error())
         await started.wait()
-        assert not provider_module._prewarm_task.done(), (  # pyright: ignore[reportPrivateUsage]
+        assert not task.done(), (
             "Setup invariant: task must still be pending so _cancel_prewarm_task "
             "reaches the cancel/await branch (not the task.done() short-circuit)."
         )
 
-        try:
-            with caplog.at_level(
-                logging.DEBUG, logger="amplifier_module_provider_github_copilot"
-            ):
-                await provider_module._cancel_prewarm_task()  # pyright: ignore[reportPrivateUsage]
-        finally:
-            provider_module._prewarm_task = None  # pyright: ignore[reportPrivateUsage]
-
-        assert provider_module._prewarm_task is None, (  # pyright: ignore[reportPrivateUsage]
-            "_cancel_prewarm_task must clear the module global after suppressing "
-            "the inner RuntimeError."
-        )
+        with caplog.at_level(logging.DEBUG, logger="amplifier_module_provider_github_copilot"):
+            await provider_module._cancel_prewarm_task(task)  # pyright: ignore[reportPrivateUsage]
 
         debug_records = [
             r
