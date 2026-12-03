@@ -371,9 +371,13 @@ class TestLogAuthSource:
         """
         from amplifier_module_provider_github_copilot import provider as provider_mod
 
-        with patch.object(provider_mod, "CopilotClientWrapper") as wrapper_cls:
-            provider_mod.GitHubCopilotProvider(config={"github_token": " cfg "})
-        wrapper_cls.assert_called_once_with(token="cfg")
+        def bound_token(config: dict[str, Any]) -> str | None:
+            wrapper = provider_mod.GitHubCopilotProvider(config=config)._client  # pyright: ignore[reportPrivateUsage]
+            return wrapper._token  # pyright: ignore[reportPrivateUsage]
+
+        assert bound_token({"github_token": " cfg "}) == "cfg"
+        assert bound_token({"github_token": False}) is None
+        assert bound_token({"github_token": "  "}) is None
 
         assert provider_mod.config_github_token({"github_token": False}) is None
         assert provider_mod.config_github_token({"github_token": 0}) is None

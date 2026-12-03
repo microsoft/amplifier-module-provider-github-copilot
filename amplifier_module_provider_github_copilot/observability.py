@@ -21,7 +21,7 @@ import dataclasses
 import functools
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -150,6 +150,8 @@ class LlmLifecycleContext:
     # P2 Fix #8: Track emission state for auto-cleanup on exception
     request_emitted: bool = field(default=False)
     response_emitted: bool = field(default=False)
+    # Reads the call's metered total for the automatic error response.
+    cost_total: Callable[[], Decimal | None] | None = None
 
     async def emit_request(
         self,
@@ -199,6 +201,7 @@ class LlmLifecycleContext:
         usage_output: int,
         usage_cache_read: int | None = None,
         usage_cache_write: int | None = None,
+        usage_reasoning: int | None = None,
         usage_cost_usd: Decimal | None = None,
         finish_reason: str | None,
         content_blocks: int,
@@ -234,6 +237,8 @@ class LlmLifecycleContext:
             usage_payload["cache_read_tokens"] = usage_cache_read
         if usage_cache_write is not None:
             usage_payload["cache_write_tokens"] = usage_cache_write
+        if usage_reasoning is not None:
+            usage_payload["reasoning_tokens"] = usage_reasoning
         # Decimal is not JSON-safe; the string form is exact. None means unknown.
         # Contract: observability:Cost:MUST:1
         usage_payload["cost_usd"] = str(usage_cost_usd) if usage_cost_usd is not None else None
@@ -284,10 +289,12 @@ class LlmLifecycleContext:
         *,
         error_type: str,
         error_message: str,
+        usage_cost_usd: Decimal | None = None,
     ) -> None:
         """Emit llm:response event for error.
 
         Contract: observability:Events:MUST:3
+        Contract: observability:Cost:MUST:6 — usage.cost_usd is the metered call total or None
         Contract: behaviors:Logging:MUST:4 - Sanitize error messages
         """
         from .security_redaction import diagnostic_error_message
@@ -305,6 +312,7 @@ class LlmLifecycleContext:
                 "duration_ms": elapsed_ms,
                 "error_type": error_type,
                 "error_message": sanitized_message,
+                "usage": {"cost_usd": str(usage_cost_usd) if usage_cost_usd is not None else None},
             },
         )
         self.response_emitted = True  # P2 Fix #8: Track emission for orphan prevention
@@ -402,5 +410,6 @@ async def llm_lifecycle(
             await ctx.emit_response_error(
                 error_type=type(exc).__name__,
                 error_message=str(exc),
+                usage_cost_usd=ctx.cost_total() if ctx.cost_total else None,
             )
         raise

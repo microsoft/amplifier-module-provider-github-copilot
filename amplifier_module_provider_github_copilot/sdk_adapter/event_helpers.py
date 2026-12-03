@@ -181,6 +181,16 @@ def _metered_billing(data: Any) -> dict[str, Any]:
     }
 
 
+def _usage_finish_reason(data: Any) -> str | None:
+    """The runtime's own finish reason for one API call, when it reports one."""
+    value = (
+        data.get("finish_reason")
+        if isinstance(data, dict)
+        else getattr(data, "finish_reason", None)
+    )
+    return value if isinstance(value, str) and value else None
+
+
 def _nano_aiu(value: Any) -> Decimal | None:
     """Return a metered amount, or None when it is absent, non-finite or negative."""
     if value is None:
@@ -197,6 +207,9 @@ def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
     kernel ``Usage`` constructor.
 
     Fields returned:
+
+    * ``finish_reason`` (str | None) — the runtime's reason for this API call
+      (``stop``, ``length``, ``content_filter``); ``None`` when not reported.
 
     * ``input_tokens`` (int, required) — equal to the SDK ``inputTokens`` field
       minus ``cacheWriteTokens`` (treated as ``0`` when absent or ``None``).
@@ -285,7 +298,11 @@ def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
             typed_data = cast(dict[str, Any], data)
             input_tokens: Any = typed_data.get("input_tokens")
             output_tokens: Any = typed_data.get("output_tokens")
-            if input_tokens is not None or output_tokens is not None:
+            if (
+                input_tokens is not None
+                or output_tokens is not None
+                or _usage_finish_reason(typed_data)
+            ):
                 in_tok = int(input_tokens) if input_tokens else 0
                 out_tok = int(output_tokens) if output_tokens else 0
                 # Cache fields: preserve None vs 0 distinction.
@@ -319,6 +336,8 @@ def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
                     "reasoning_tokens": reasoning,
                     # Contract: streaming-contract:usage:MUST:5
                     "resolved_model": _resolved_auto_model(data),
+                    # Contract: streaming-contract:FinishReason:MUST:7
+                    "finish_reason": _usage_finish_reason(data),
                     # Contract: streaming-contract:usage:MUST:6
                     **_metered_billing(data),
                 }
@@ -332,7 +351,7 @@ def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
     if data is not None:
         input_tokens = getattr(data, "input_tokens", None)
         output_tokens = getattr(data, "output_tokens", None)
-        if input_tokens is not None or output_tokens is not None:
+        if input_tokens is not None or output_tokens is not None or _usage_finish_reason(data):
             in_tok = int(input_tokens) if input_tokens else 0
             out_tok = int(output_tokens) if output_tokens else 0
             raw_cache_read = getattr(data, "cache_read_tokens", None)
@@ -358,6 +377,8 @@ def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
                 "reasoning_tokens": reasoning,
                 # Contract: streaming-contract:usage:MUST:5
                 "resolved_model": _resolved_auto_model(data),
+                # Contract: streaming-contract:FinishReason:MUST:7
+                "finish_reason": _usage_finish_reason(data),
                 # Contract: streaming-contract:usage:MUST:6
                 **_metered_billing(data),
             }

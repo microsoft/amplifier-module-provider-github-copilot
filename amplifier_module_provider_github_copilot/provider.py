@@ -93,7 +93,9 @@ from .request_adapter import (
     build_request_payload_for_observability,
     build_response_payload_for_observability,
     convert_chat_request,
+    request_timeout_seconds,
     resolve_provider_default_effort,
+    response_format_plan,
     validate_context_tier,
     validate_reasoning_effort,
 )
@@ -683,7 +685,10 @@ class GitHubCopilotProvider:
                     field_type="boolean",
                     # Prompt-text tightening only -- id/field_type/default/required/
                     # requires_model unchanged.
-                    prompt="Use the long-context tier by default?",
+                    prompt=(
+                        "Use the long-context tier by default? "
+                        "(ignored if the selected model doesn't support it)"
+                    ),
                     required=False,
                     default="false",
                     requires_model=True,
@@ -696,7 +701,10 @@ class GitHubCopilotProvider:
                     field_type="choice",
                     # Prompt-text tightening only -- id/field_type/choices/default/
                     # required/requires_model unchanged.
-                    prompt="Default reasoning effort",
+                    prompt=(
+                        "Default reasoning effort "
+                        "(ignored if the selected model doesn't support it)"
+                    ),
                     choices=["model default", *REASONING_EFFORT_LEVELS],
                     required=False,
                     default="model default",
@@ -776,6 +784,7 @@ class GitHubCopilotProvider:
         internal_request = convert_chat_request(
             request,
             default_model=self._effective_default_model,
+            options=kwargs,
         )
 
         # Load configs
@@ -783,6 +792,26 @@ class GitHubCopilotProvider:
 
         # Effective model: request.model > runtime config > YAML default
         model = internal_request.model or self._effective_default_model
+
+        # Pre-flight: a malformed timeout raises before any event.
+        request_timeout = request_timeout_seconds(request)
+        # Three-Medium: timeout from YAML config; a per-call request.timeout wins.
+        # Contract: provider-protocol:complete:MUST:18
+        configured_timeout = (
+            request_timeout
+            if request_timeout is not None
+            else kwargs.get(
+                "_timeout_seconds",
+                self.config.get("timeout", self._provider_config.defaults["timeout"]),
+            )
+        )
+        timeout_seconds = None if configured_timeout is None else float(configured_timeout)
+
+        # Contract: provider-protocol:complete:MUST:20. Before the capability
+        # gates below, which read the catalog (a cold cache would defer them to the
+        # SDK), and bounded by the same effective timeout as the call so a stalled
+        # catalog cannot hold it.
+        await self.warm_model_metadata(timeout_seconds)
 
         # Contract: provider-protocol:complete:MUST:11. Layer-1 capability gate.
         # Skip the cache read when no effort was requested to keep the hot path
@@ -818,7 +847,13 @@ class GitHubCopilotProvider:
         # ChatRequest membrane does), so a caller value that MUST:11 dropped for an
         # incapable model does NOT spuriously re-trigger the operator default on the
         # same model (the raw truthy field, not the dropped result, is checked).
-        if not internal_request.reasoning_effort and self._reasoning_effort is not None:
+        # An explicit ``extended_thinking=False`` also skips the default: the caller
+        # asked for no extra thinking on this call (typed effort still wins above).
+        if (
+            not internal_request.reasoning_effort
+            and self._reasoning_effort is not None
+            and kwargs.get("extended_thinking") is not False
+        ):
             _default_model_info = self._lookup_copilot_model_info(model)
             validated_reasoning_effort = resolve_provider_default_effort(
                 self._reasoning_effort,
@@ -848,6 +883,8 @@ class GitHubCopilotProvider:
                 model_id=model,
             )
 
+        response_schema, format_degradation = response_format_plan(request)
+
         # Every billed attempt of this call (retries, discarded fake-tool attempt,
         # final answer) lands here and in the session total, so the llm:response cost
         # equals what session.cost gained for the call.
@@ -859,19 +896,10 @@ class GitHubCopilotProvider:
             if self._add_cost:
                 self._add_cost(cost)
 
-        # Contract: provider-protocol:complete:MUST:16. After every pre-flight
-        # check (they raise before any SDK call) and bounded by the completion
-        # timeout so a stalled catalog cannot hold the call.
-        configured_timeout = kwargs.get(
-            "_timeout_seconds",
-            self.config.get("timeout", self._provider_config.defaults["timeout"]),
-        )
-        timeout_seconds = None if configured_timeout is None else float(configured_timeout)
-        await self.warm_model_metadata(timeout_seconds)
-
         # Create lifecycle context for observability (handles timing)
         # raw=self._raw passes per-instance flag parsed once in __init__
         async with llm_lifecycle(self.coordinator, model, raw=self._raw) as ctx:
+            ctx.cost_total = call_cost.total
             # Real SDK path: use client wrapper with STREAMING
             retry_config = self._retry_config
 
@@ -927,6 +955,7 @@ class GitHubCopilotProvider:
                         context_tier=validated_context_tier,
                         request_id=request_id,
                         use_streaming=_use_streaming,
+                        response_schema=response_schema,
                     )
                     break  # Success
 
@@ -935,6 +964,7 @@ class GitHubCopilotProvider:
                         await ctx.emit_response_error(
                             error_type=type(e).__name__,
                             error_message=str(e),
+                            usage_cost_usd=call_cost.total(),
                         )
                         raise
 
@@ -960,6 +990,7 @@ class GitHubCopilotProvider:
                         await ctx.emit_response_error(
                             error_type=type(e).__name__,
                             error_message=str(e),
+                            usage_cost_usd=call_cost.total(),
                         )
                         raise
 
@@ -972,6 +1003,7 @@ class GitHubCopilotProvider:
                     await ctx.emit_response_error(
                         error_type=type(abort).__name__,
                         error_message=str(abort),
+                        usage_cost_usd=call_cost.total(),
                     )
                     raise abort from None
 
@@ -985,6 +1017,7 @@ class GitHubCopilotProvider:
                         await ctx.emit_response_error(
                             error_type=type(translated).__name__,
                             error_message=str(translated),
+                            usage_cost_usd=call_cost.total(),
                         )
                         raise translated from e
 
@@ -1010,6 +1043,7 @@ class GitHubCopilotProvider:
                         await ctx.emit_response_error(
                             error_type=type(translated).__name__,
                             error_message=str(translated),
+                            usage_cost_usd=call_cost.total(),
                         )
                         raise translated from e
 
@@ -1051,14 +1085,6 @@ class GitHubCopilotProvider:
                 try:
                     # Each correction opens a fresh SDK session. It has not seen
                     # the original image, so preserve the original detached blobs.
-                    # Correction responses only need to produce a structured tool call —
-                    # cap at 512 tokens to bound cost/latency regardless of the caller's
-                    # original cap. Respects caller ceiling if it is lower.
-                    _correction_cap = (
-                        min(512, internal_request.max_tokens)
-                        if internal_request.max_tokens is not None
-                        else 512
-                    )
                     await self._execute_billed_completion(
                         charge=charge,
                         client=self._client,
@@ -1070,7 +1096,7 @@ class GitHubCopilotProvider:
                         tools=internal_request.tools or None,
                         attachments=internal_request.attachments or None,
                         system_message=internal_request.system_message,
-                        max_tokens=_correction_cap,
+                        max_tokens=internal_request.max_tokens,
                         # Contract: provider-protocol:complete:MUST:11.
                         # Forward the same validated value the main path used
                         # so reasoning posture is uniform across the turn;
@@ -1082,6 +1108,7 @@ class GitHubCopilotProvider:
                         context_tier=validated_context_tier,
                         request_id=request_id,
                         use_streaming=_use_streaming,
+                        response_schema=response_schema,
                     )
                 except asyncio.CancelledError:
                     # C-2: Same guard for the fake-tool correction path.
@@ -1091,6 +1118,7 @@ class GitHubCopilotProvider:
                     await ctx.emit_response_error(
                         error_type=type(abort).__name__,
                         error_message=str(abort),
+                        usage_cost_usd=call_cost.total(),
                     )
                     raise abort from None
 
@@ -1114,6 +1142,7 @@ class GitHubCopilotProvider:
                     await ctx.emit_response_error(
                         error_type=type(translated).__name__,
                         error_message=str(translated),
+                        usage_cost_usd=call_cost.total(),
                     )
                     raise translated from e
             else:
@@ -1121,9 +1150,16 @@ class GitHubCopilotProvider:
 
             # Build response and emit success event
             response = accumulator.to_chat_response()
+            if format_degradation is not None:
+                response.degradation = format_degradation
             response_tool_calls = len(response.tool_calls) if response.tool_calls else 0
             response_cost = response.usage.cost_usd if response.usage else None
             charge(response_cost)
+            if response.usage is not None:
+                # The call total (retries and discarded attempts included), the
+                # same figure as llm:response and session.cost.
+                # Contract: observability:Cost:MUST:4
+                response.usage.cost_usd = call_cost.total()
             # DEBUG: Log response details before returning to orchestrator
             logger.debug(
                 "[COMPLETE] Returning response: finish_reason=%s, tool_calls=%d, "
@@ -1139,6 +1175,7 @@ class GitHubCopilotProvider:
                 usage_output=response.usage.output_tokens if response.usage else 0,
                 usage_cache_read=response.usage.cache_read_tokens if response.usage else None,
                 usage_cache_write=response.usage.cache_write_tokens if response.usage else None,
+                usage_reasoning=response.usage.reasoning_tokens if response.usage else None,
                 usage_cost_usd=call_cost.total(),
                 finish_reason=response.finish_reason,
                 content_blocks=len(response.content) if response.content else 0,
@@ -1203,7 +1240,7 @@ class GitHubCopilotProvider:
         does not use up the attempt: the first completion tries once more.
         ``list_models()`` stays a fresh, cache-free probe.
 
-        Contract: provider-protocol:complete:MUST:16
+        Contract: provider-protocol:complete:MUST:20
         Contract: provider-protocol:mount:MUST:8 (also called from mount())
         """
         if self._model_metadata_attempted or self._copilot_models_cache:
@@ -1299,6 +1336,7 @@ class GitHubCopilotProvider:
         context_tier: str | None = None,
         request_id: str | None = None,
         use_streaming: bool = True,
+        response_schema: dict[str, Any] | None = None,
     ) -> None:
         """Execute a single SDK completion, draining events to accumulator.
 
@@ -1461,7 +1499,11 @@ class GitHubCopilotProvider:
                     # Contract: sdk-boundary:ImagePassthrough:MUST:7
                     logger.debug("[SDK_COMPLETION] Sending prompt to SDK session...")
                     submitted["started"] = True
-                    await sdk_session.send(prompt, attachments=attachments)
+                    # Only a real schema adds the kwarg, so plain sends stay unchanged.
+                    send_options: dict[str, Any] = {}
+                    if response_schema is not None:
+                        send_options["response_schema"] = response_schema
+                    await sdk_session.send(prompt, attachments=attachments, **send_options)
                     logger.debug("[SDK_COMPLETION] Prompt sent, waiting for idle_event...")
                     # Await idle_event directly — deadline is enforced by the enclosing
                     # async with asyncio.timeout(timeout): above.

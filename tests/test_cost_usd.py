@@ -677,6 +677,192 @@ class TestUsageHasOneOwner:
         assert _total_usd(total) == Decimal("0.03")
 
 
+class TestFinalCallTruthInTheResponse:
+    """Contract: streaming-contract:usage:MUST:7, FinishReason:MUST:7,
+    observability:Cost:MUST:4,6, observability:Events:MUST:8
+    """
+
+    @staticmethod
+    def _usage(out: int, reasoning: int | None, inp: int, nano: float, reason: str | None) -> Any:
+        return SessionEvent(
+            type=SessionEventType.ASSISTANT_USAGE,
+            data=SessionEventData(
+                input_tokens=inp,
+                output_tokens=out,
+                reasoning_tokens=reasoning,
+                finish_reason=reason,
+                ai_credits_status="complete",  # type: ignore[arg-type]
+                copilot_usage=SimpleNamespace(total_nano_aiu=nano),
+            ),
+        )
+
+    def test_merge_sums_generated_tokens_and_keeps_the_last_input(self) -> None:
+        from amplifier_module_provider_github_copilot.streaming import merge_usage_events
+
+        first = {"input_tokens": 147, "output_tokens": 256, "reasoning_tokens": 256}
+        last = {"input_tokens": 420, "output_tokens": 0, "reasoning_tokens": None}
+
+        merged = merge_usage_events([first, last])
+
+        assert (merged["input_tokens"], merged["output_tokens"]) == (420, 256)
+        assert (merged["reasoning_tokens"], merged["total_tokens"]) == (256, 676)
+
+    def test_merge_leaves_reasoning_unknown_when_no_call_reports_it(self) -> None:
+        from amplifier_module_provider_github_copilot.streaming import merge_usage_events
+
+        merged = merge_usage_events(
+            [
+                {"input_tokens": 1, "output_tokens": 2, "reasoning_tokens": None},
+                {"input_tokens": 1, "output_tokens": 3, "reasoning_tokens": None},
+            ]
+        )
+
+        assert merged["reasoning_tokens"] is None
+        assert merged["output_tokens"] == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["length", "content_filter"])
+    async def test_empty_answer_reports_the_runtime_reason_not_stop(self, reason: str) -> None:
+        usage = self._usage(0, None, 420, float(NANO_AIU), reason)
+
+        class Session(MockSDKSession):
+            async def send(self, prompt: str, **_: Any) -> str:
+                for event in (usage, idle_event()):
+                    for handler in self._handlers:
+                        handler(event)
+                return "message-id"
+
+        provider, request = _provider_and_request(Session, MagicMock(), SessionCost())
+
+        response = await provider.complete(request)
+
+        assert response.finish_reason == reason
+
+    @pytest.mark.asyncio
+    async def test_a_normal_stop_stays_stop(self) -> None:
+        usage = self._usage(5, None, 10, float(NANO_AIU), "stop")
+
+        class Session(MockSDKSession):
+            async def send(self, prompt: str, **_: Any) -> str:
+                for event in (text_delta_event("ok"), usage, idle_event()):
+                    for handler in self._handlers:
+                        handler(event)
+                return "message-id"
+
+        provider, request = _provider_and_request(Session, MagicMock(), SessionCost())
+
+        assert (await provider.complete(request)).finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_response_and_event_carry_reasoning_tokens_and_the_call_total(self) -> None:
+        attempts = 0
+
+        class Session(MockSDKSession):
+            async def send(self, prompt: str, **_: Any) -> str:
+                nonlocal attempts
+                attempts += 1
+                text = "Use [Tool Call: read_file] now" if attempts == 1 else "done"
+                events = (
+                    text_delta_event(text),
+                    TestFinalCallTruthInTheResponse._usage(7, 3, 10, float(NANO_AIU), "stop"),
+                    idle_event(),
+                )
+                for event in events:
+                    for handler in self._handlers:
+                        handler(event)
+                return "message-id"
+
+        coordinator = MagicMock()
+        coordinator.hooks.emit = AsyncMock()
+        total = SessionCost()
+        provider, request = _provider_and_request(Session, coordinator, total)
+        request.tools = [{"name": "read_file", "description": "Read file"}]
+
+        response = await provider.complete(request)
+
+        both = Decimal("0.042") * 2
+        assert response.usage is not None
+        assert response.usage.cost_usd == both
+        assert response.usage.reasoning_tokens == 3
+        emitted = [
+            c.args[1]["usage"]
+            for c in coordinator.hooks.emit.call_args_list
+            if c.args[0] == "llm:response"
+        ]
+        assert emitted[0]["reasoning_tokens"] == 3
+        assert emitted[0]["cost_usd"] == str(both)
+
+    @pytest.mark.asyncio
+    async def test_error_response_event_carries_the_call_cost(self) -> None:
+        class Session(_MeteredUsageSession):
+            async def send(self, prompt: str, **_: Any) -> str:
+                await super().send(prompt)
+                raise ConfigurationError("rejected", provider="p")
+
+        coordinator = MagicMock()
+        coordinator.hooks.emit = AsyncMock()
+        provider, request = _provider_and_request(Session, coordinator, SessionCost())
+
+        with pytest.raises(ConfigurationError):
+            await provider.complete(request)
+
+        assert _response_costs(coordinator) == [str(Decimal("0.042"))]
+
+    @pytest.mark.asyncio
+    async def test_error_response_event_cost_is_null_when_nothing_was_billed(self) -> None:
+        class Session(MockSDKSession):
+            async def send(self, prompt: str, **_: Any) -> str:
+                for handler in self._handlers:
+                    handler(error_event("boom"))
+                return "message-id"
+
+        coordinator = MagicMock()
+        coordinator.hooks.emit = AsyncMock()
+        provider, request = _provider_and_request(Session, coordinator, SessionCost())
+        provider._calculate_retry_delay = lambda *_: 0.0  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+
+        with pytest.raises(LLMError):
+            await provider.complete(request)
+
+        assert _response_costs(coordinator) == [None]
+
+    @pytest.mark.asyncio
+    async def test_automatic_error_response_carries_the_call_cost(self) -> None:
+        from amplifier_module_provider_github_copilot.observability import llm_lifecycle
+
+        coordinator = MagicMock()
+        coordinator.hooks.emit = AsyncMock()
+
+        with pytest.raises(asyncio.CancelledError):
+            async with llm_lifecycle(coordinator, "m") as ctx:
+                ctx.cost_total = lambda: Decimal("0.042")
+                await ctx.emit_request(
+                    message_count=1,
+                    tool_count=0,
+                    streaming=True,
+                    timeout=None,
+                    request_id="r",
+                )
+                raise asyncio.CancelledError
+
+        assert _response_costs(coordinator) == [str(Decimal("0.042"))]
+
+    def test_usage_with_only_a_finish_reason_is_kept(self) -> None:
+        from amplifier_module_provider_github_copilot.sdk_adapter.event_helpers import (
+            extract_usage_data,
+        )
+
+        event = SessionEvent(
+            type=SessionEventType.ASSISTANT_USAGE,
+            data=SessionEventData(finish_reason="content_filter"),
+        )
+
+        extracted = extract_usage_data(event)
+
+        assert extracted is not None
+        assert extracted["finish_reason"] == "content_filter"
+
+
 class TestMountRegistersSessionCost:
     """Contract: observability:Cost:MUST:2"""
 

@@ -1200,7 +1200,7 @@ class TestE2EToolCaptureHappyPath:
 
 # =============================================================================
 # First-completion model metadata
-# Contract: provider-protocol:complete:MUST:16
+# Contract: provider-protocol:complete:MUST:20
 # =============================================================================
 
 
@@ -1237,6 +1237,20 @@ class TestFirstCompletionWarmsModelMetadata:
         assert before["context_window"] == 128_000
         assert after["context_window"] == 100_000
         assert after["max_output_tokens"] == 64_000
+
+    @pytest.mark.asyncio
+    async def test_first_call_effort_is_gated_by_the_freshly_loaded_catalog(self) -> None:
+        from tests.test_models import make_sdk_model_info
+
+        plain = make_sdk_model_info(model_id="claude-haiku-5.5", supports_reasoning_effort=False)
+        client = MockCopilotClientWrapper(events=[text_delta_event("ok")], model_list=[plain])
+        provider = self._provider(client)
+        request = _create_mock_request("claude-haiku-5.5")
+        request.reasoning_effort = "medium"
+
+        await provider.complete(request)
+
+        assert client.last_reasoning_effort is None
 
     @pytest.mark.asyncio
     async def test_catalog_failure_does_not_fail_the_completion(self) -> None:

@@ -9,6 +9,7 @@
 - **Status:** Specification
 - **History:**
   - **2.1** — `usage:MUST:7`: usage payloads are held by the router and never queued, so a drain cannot replace the merged total (2026-12-06)
+  - **2.0** — `FinishReason:MUST:7` (a final runtime call that ended on `length` or `content_filter` sets `finish_reason`; turn_end carries none); `usage:MUST:7` sums `output_tokens` and `reasoning_tokens` across calls (2026-12-06)
   - **1.9** — `usage:MUST:6`: a metered amount that is not a finite, non-negative number is unknown (`None`) (2026-12-05)
   - **1.8** — Added `usage:MUST:7` (all `assistant.usage` payloads of one send are summed for cost) (2026-12-04)
   - **1.7** — Added `usage:MUST:6` (`Usage.cost_usd` from the runtime-metered amount when complete, converted by one named policy constant) (2026-12-03)
@@ -205,9 +206,9 @@ def add(self, event: DomainEvent) -> None:
 
 **Rationale:** The runtime meters each call; catalog price times tokens would miss reasoning, cache and routing. The value is the list price of the usage: plan allowances can lower the amount actually billed. See `observability:Cost:MUST:1` for the `llm:response` field and `observability:Cost:MUST:2` for the session total.
 
-**streaming-contract:usage:MUST:7**: One send can produce several `assistant.usage` payloads, one per API call the runtime made (for example when it re-asks after a response hit the output limit). The provider MUST keep every payload of the attempt, report the token fields of the last one, and set the cost to the sum of their metered amounts (`None` if any payload's amount is unknown). This applies on success, error and cancellation alike. The router keeps these payloads in one holder and does not queue them; the merged holder is the only source of the attempt’s usage, and `USAGE_UPDATE` is that merged result.
+**streaming-contract:usage:MUST:7**: One send can produce several `assistant.usage` payloads, one per API call the runtime made (for example when it re-asks after a response hit the output limit). The provider MUST keep every payload of the attempt, report `input_tokens` and the other context fields of the last one, sum `output_tokens` and `reasoning_tokens` over all of them (`reasoning_tokens` stays `None` when none reports it), and set the cost to the sum of their metered amounts (`None` if any payload's amount is unknown). This applies on success, error and cancellation alike. The router keeps these payloads in one holder and does not queue them; the merged holder is the only source of the attempt’s usage, and `USAGE_UPDATE` is that merged result.
 
-**Rationale:** Keeping only the last payload dropped the cost of the truncated call, so the session total fell below what the runtime billed.
+**Rationale:** Keeping only the last payload dropped the cost and the generated tokens of the truncated call, so the session total fell below what the runtime billed.
 
 ---
 
@@ -433,6 +434,7 @@ class StreamingChatResponse(ChatResponse):
 | `streaming-contract:ToolCapture:MUST:2` | Tool calls in final response |
 | `streaming-contract:FinishReason:MUST:5` | finish_reason="tool_calls" when tool_calls present |
 | `streaming-contract:FinishReason:MUST:6` | When accumulated `finish_reason == "length"` (SDK indicated truncation due to output token limit), MUST log one WARNING per turn including observed output token count when available; response MUST still be returned to orchestrator unchanged |
+| `streaming-contract:FinishReason:MUST:7` | With no tool calls, when the last `assistant.usage` payload reports `length` or `content_filter`, that is the `finish_reason` (turn_end carries none, so it must not read as `stop`) |
 | `streaming-contract:Response:MUST:1` | Final response uses kernel types |
 | `streaming-contract:completion:MUST:1` | Events after TURN_COMPLETE are ignored (except usage) |
 | `streaming-contract:completion:MUST:2` | Events after ERROR are ignored (except usage) |
@@ -442,7 +444,7 @@ class StreamingChatResponse(ChatResponse):
 | `streaming-contract:usage:MUST:4` | `reasoning_tokens` forwarded to kernel `Usage` (breakdown of `output_tokens`, absent stays `None`) |
 | `streaming-contract:usage:MUST:5` | `auto` requests surface the runtime-chosen model in `ChatResponse.metadata["github_copilot_resolved_model"]` |
 | `streaming-contract:usage:MUST:6` | `Usage.cost_usd` from metered nano-AIU only when `ai_credits_status` is complete and the amount is finite and non-negative; else `None` |
-| `streaming-contract:usage:MUST:7` | All usage payloads of one send are summed for cost; tokens from the last |
+| `streaming-contract:usage:MUST:7` | All usage payloads of one send are summed for cost, `output_tokens` and `reasoning_tokens`; `input_tokens` from the last |
 | `streaming-contract:SessionLifecycle:MUST:1` | Provider validates idle_events config at load time |
 | `streaming-contract:ProgressiveStreaming:SHOULD:1` | Emit llm:content_block events |
 | `streaming-contract:ProgressiveStreaming:SHOULD:2` | Async fire-and-forget emission |

@@ -1,7 +1,9 @@
 # Contract: Observability
 
 ## Version
-- **Current:** 2.3 (Cost:MUST:3: output the runtime sent before an error or cancellation counts as started.)
+- **Current:** 2.5 (error `llm:response` carries `usage.cost_usd` (Cost:MUST:6); success `llm:response` carries `reasoning_tokens` (Events:MUST:8); `ChatResponse.usage.cost_usd` is the call total (Cost:MUST:4).)
+- **Prior:** 2.4 (Cost:MUST:4 wording: only successful calls replay to the session total; the error `llm:response` carries no cost.)
+- **Prior:** 2.3 (Cost:MUST:3: output the runtime sent before an error or cancellation counts as started.)
 - **Prior:** 2.2 (a metered attempt is charged even when it later fails; Cost:MUST:5.)
 - **Prior:** 2.1 (Debug:MUST:4: raw `llm:response` carries no message content.)
 - **Prior:** 2.0 (`llm:response` `usage.cost_usd` is the whole-call cost: retries and the discarded fake-tool attempt are included; Cost:MUST:4.)
@@ -57,6 +59,7 @@ This contract defines observability policy for provider instrumentation. Observa
    `request_id` and echoes it on the terminal `llm:response` / `provider:error`
    (and on `provider:retry`), so one id joins every event of the call. Retries
    within one `complete()` share it.
+8. **MUST** include `reasoning_tokens` in the `usage` payload of a successful `llm:response` when the runtime reported it; absent when `None`.
 
 ### SHOULD Constraints
 
@@ -152,8 +155,9 @@ The `usage` payload of `llm:response` and the kernel `session.cost` channel repo
 1. **MUST** include `cost_usd` in the `usage` payload of every successful `llm:response` as an exact decimal string, or `None` when the cost is unknown. `None` never means free.
 2. **MUST** register one `session.cost` contributor named `provider-github-copilot` per `mount()`, backed by a total owned by that mount. The kernel may mount a provider more than once per session and appends contributors; a per-mount total means only the provider instance that serves calls reports data, so the session total is never counted twice.
 3. **MUST** return `None` from the contributor before any call completes, and `{"cost_usd": None}` once any call had an unknown cost: a partial sum is not a session cost. A call that fails or is cancelled after the runtime began producing output (any content, thinking or tool-call event it sent, whether or not the caller consumed it) is billed without a usage report, so it counts as unknown; a call rejected before any output is unbilled and leaves the total unchanged. The discarded first attempt of a fake-tool correction is billed too, so its cost (or unknown) is added before the retry.
-4. **MUST** report in `llm:response` `usage.cost_usd` the sum of every billed attempt of that call: transient-retry attempts that failed after output, the discarded fake-tool attempt, and the final answer. An attempt with unknown cost makes the call cost `None`. A replay of `llm:response` costs then equals the `session.cost` total. Token counts stay those of the final answer.
+4. **MUST** report in `llm:response` `usage.cost_usd` and in the returned `ChatResponse.usage.cost_usd` the sum of every billed attempt of that call: transient-retry attempts that failed after output, the discarded fake-tool attempt, and the final answer. An attempt with unknown cost makes the call cost `None`. Token counts stay those of the final answer.
 5. **MUST** charge an attempt whose metered usage arrived, whatever happens after: an error or cancellation after the usage report does not drop it. Only an attempt that produced output but no usage report is unknown (clause 3); an attempt with neither is unbilled. The runtime can bill several API calls inside one send (it re-asks on its own when a response hits the output limit), so every `assistant.usage` payload of the attempt counts (`streaming-contract:usage:MUST:7`).
+6. **MUST** include `usage.cost_usd` in the error `llm:response` too: the metered total of the call so far as an exact string, or `None` when unknown or nothing was billed, so a consumer replaying events does not mark the session incomplete.
 
 ---
 
@@ -173,8 +177,10 @@ The `usage` payload of `llm:response` and the kernel `session.cost` channel repo
 | `observability:Cost:MUST:1` | llm:response usage.cost_usd is an exact string or None |
 | `observability:Cost:MUST:2` | One `session.cost` contributor per mount, with a per-mount total |
 | `observability:Cost:MUST:3` | Unknown cost makes the total unknown; no data before the first call |
-| `observability:Cost:MUST:4` | `llm:response` `usage.cost_usd` is the sum of every billed attempt of the call (it equals the `session.cost` gain); any unknown attempt makes it `None` |
+| `observability:Cost:MUST:4` | `llm:response` and `ChatResponse` `usage.cost_usd` are the sum of every billed attempt of the call (it equals the `session.cost` gain); any unknown attempt makes it `None` |
 | `observability:Cost:MUST:5` | A metered attempt is charged even if it later errors or is cancelled; all usage payloads of one send are summed |
+| `observability:Cost:MUST:6` | Error `llm:response` carries `usage.cost_usd` (call total so far, or `None`) |
+| `observability:Events:MUST:8` | Success `llm:response` usage carries `reasoning_tokens` when reported |
 | `observability:Verbosity:MUST:1` | Single raw flag |
 | `observability:Debug:MUST:1` | raw=true → tool_schemas list in llm:request raw payload |
 | `observability:Debug:MUST:2` | raw=true → system_message_length int in llm:request raw payload |

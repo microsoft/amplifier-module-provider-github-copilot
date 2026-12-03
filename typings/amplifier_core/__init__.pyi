@@ -7,7 +7,7 @@ The actual types come from the amplifier-core package at runtime.
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .llm_errors import AbortError as AbortError
 from .llm_errors import AccessDeniedError as AccessDeniedError
@@ -89,6 +89,35 @@ class ChatRequest(ModelDumpMixin):
     temperature: float | None = None
     routing_model: str | None = None
     attachments: list[Any] | None = None
+    response_format: ResponseFormat | None = None
+    timeout: float | None = None
+
+
+@dataclass
+class ResponseFormatText:
+    type: Literal["text"] = "text"
+
+
+@dataclass
+class ResponseFormatJson:
+    type: Literal["json"] = "json"
+
+
+@dataclass
+class ResponseFormatJsonSchema:
+    json_schema: dict[str, Any]
+    type: Literal["json_schema"] = "json_schema"
+    strict: bool | None = None
+
+
+ResponseFormat = ResponseFormatText | ResponseFormatJson | ResponseFormatJsonSchema
+
+
+@dataclass
+class Degradation:
+    requested: str
+    actual: str
+    reason: str
 
 
 @dataclass
@@ -99,6 +128,7 @@ class ChatResponse(ModelDumpMixin):
     usage: Usage | None = None
     finish_reason: str | None = None
     metadata: dict[str, Any] | None = None
+    degradation: Degradation | None = None
     # Additional fields used by tests/streaming
     content_blocks: list[Any] | None = None
     text: str | None = None

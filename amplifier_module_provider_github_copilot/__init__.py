@@ -265,8 +265,9 @@ async def _cancel_prewarm_task(task: asyncio.Task[None] | None) -> None:
 async def _release_shared_client(client: CopilotClientWrapper | None = None) -> None:
     """Release a reference to a shared client, closing when its count reaches 0.
 
-    Safe to call multiple times - refcount floors at 0. A client that has
-    already been replaced in the registry is ignored.
+    Call once per acquire. A client no longer in the registry is ignored, but
+    a second call for a client that is still shared drops another holder's
+    reference, so callers guard against releasing twice (see ``cleanup``).
     """
     client_to_close: CopilotClientWrapper | None = None
 

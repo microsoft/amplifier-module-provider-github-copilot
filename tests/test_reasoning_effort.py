@@ -1472,6 +1472,35 @@ class TestReasoningEffortProviderDefault:
         assert isinstance(result, ChatResponse)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "request_effort", "expected"),
+        [
+            ({"extended_thinking": False}, None, None),
+            ({"extended_thinking": True}, None, "medium"),
+            ({"extended_thinking": False}, "low", "low"),
+            ({"extended_thinking": False, "reasoning_effort": "high"}, None, "high"),
+        ],
+    )
+    async def test_extended_thinking_false_skips_the_operator_default(
+        self, kwargs: dict[str, Any], request_effort: str | None, expected: str | None
+    ) -> None:
+        """Contract: provider-protocol:complete:MUST:17
+
+        Mutation check: dropping the ``extended_thinking`` condition from the
+        MUST:14 block applies 'medium' to the first case.
+        """
+        from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
+
+        wrapper, session_calls = _make_capturing_wrapper(fake_text="ok", clean_text="ok")
+        provider = GitHubCopilotProvider(
+            config={"reasoning_effort": "medium"},
+            client=wrapper,  # type: ignore[arg-type]
+        )
+        await provider.complete(self._make_request(request_effort, with_tools=False), **kwargs)
+
+        assert session_calls[0]["reasoning_effort"] == expected
+
+    @pytest.mark.asyncio
     async def test_provider_default_does_not_mutate_chat_request(self) -> None:
         """MUST:14: resolving the operator-configured default MUST NOT write the
         effective value back onto the ChatRequest — the resolved effort lives in

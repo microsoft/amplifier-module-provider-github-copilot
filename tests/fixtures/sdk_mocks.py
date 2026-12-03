@@ -86,6 +86,7 @@ class SessionEventData:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
     tool_requests: list[dict[str, Any]] | None = None
 
     # assistant.usage billing fields (SDK AssistantUsageData)

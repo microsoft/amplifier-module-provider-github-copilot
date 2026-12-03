@@ -14,6 +14,9 @@ from amplifier_core.llm_errors import AuthenticationError, NetworkError
 from amplifier_module_provider_github_copilot import models as models_module
 from amplifier_module_provider_github_copilot.models import discover_and_map_models
 
+# Read before the autouse fixture zeroes them.
+_SHIPPED_DELAYS = models_module._CATALOG_RETRY_DELAYS  # pyright: ignore[reportPrivateUsage]
+
 
 def _sdk_model() -> Any:
     return SimpleNamespace(
@@ -72,6 +75,26 @@ async def test_persistent_transient_failure_raises_after_bounded_attempts() -> N
         await discover_and_map_models(client)
 
     assert client.calls == len(models_module._CATALOG_RETRY_DELAYS) + 1  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_shipped_delays_pause_between_attempts_and_stay_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slept: list[float] = []
+
+    async def record(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(models_module, "_CATALOG_RETRY_DELAYS", _SHIPPED_DELAYS)
+    monkeypatch.setattr("asyncio.sleep", record)
+    client = _FlakyClient([_transient()] * 10)
+
+    with pytest.raises(NetworkError):
+        await discover_and_map_models(client)
+
+    assert client.calls == 3
+    assert len(slept) == 2 and all(d > 0 for d in slept)
+    assert sum(slept) <= 2.0
 
 
 async def test_non_retryable_failure_is_raised_immediately() -> None:

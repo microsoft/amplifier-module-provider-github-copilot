@@ -154,17 +154,28 @@ class AccumulatedResponse:
     is_complete: bool = False
 
 
+_CUT_SHORT_REASONS = ("length", "content_filter")
+
+
 def merge_usage_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Merge the ``assistant.usage`` payloads of one send into one usage record.
 
     One send can bill several runtime API calls (the runtime retries a response
-    cut off by the output limit on its own). Token fields come from the last
-    payload, which describes the final context; the metered cost is the sum of
-    every payload, and unknown (``None``) when any payload's amount is unknown.
+    cut off by the output limit on its own). ``input_tokens`` and the other
+    context fields come from the last payload, which describes the final
+    context. ``output_tokens`` and ``reasoning_tokens`` are the sum over every
+    payload (tokens generated and billed across all calls; ``reasoning_tokens``
+    stays ``None`` when no payload reports it). The metered cost is also the sum,
+    and unknown (``None``) when any payload's amount is unknown.
+    ``events`` must not be empty.
 
     Contract: streaming-contract:usage:MUST:7
     """
     merged = dict(events[-1])
+    merged["output_tokens"] = sum(e.get("output_tokens") or 0 for e in events)
+    merged["total_tokens"] = merged.get("input_tokens", 0) + merged["output_tokens"]
+    reasoning = [e["reasoning_tokens"] for e in events if e.get("reasoning_tokens") is not None]
+    merged["reasoning_tokens"] = sum(reasoning) if reasoning else None
     total: Decimal | None = Decimal(0)
     for event in events:
         nano = event.get("total_nano_aiu")
@@ -438,12 +449,18 @@ class StreamingAccumulator:
         # CRITICAL: tool_calls ALWAYS override SDK finish_reason
         # The SDK may send "stop" even when there are tool calls (deny flow),
         # but we MUST tell the orchestrator to execute them.
+        runtime_reason = (self.usage or {}).get("finish_reason")
         if tool_calls:
             # Tool calls present: orchestrator must execute them
             # Overrides any SDK-provided finish_reason
             # Valid values per amplifier-core proto:
             #   "stop", "tool_calls", "length", "content_filter"
             normalized_finish_reason = "tool_calls"
+        elif runtime_reason in _CUT_SHORT_REASONS:
+            # The last runtime call ended on its own limit or filter. turn_end
+            # carries no reason (mapped to "stop"), so the usage report is the truth.
+            # Contract: streaming-contract:FinishReason:MUST:7
+            normalized_finish_reason = runtime_reason
         elif not self.finish_reason:
             # No tool calls and no SDK finish_reason: normal completion
             # Use "stop" per amplifier-core proto (not "end_turn" which is an SDK input key)

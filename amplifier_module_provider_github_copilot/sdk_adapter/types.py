@@ -124,17 +124,21 @@ class SessionHandle:
         prompt: str,
         *,
         attachments: list[dict[str, Any]] | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> None:
         """Send a message to the session.
 
         Args:
             prompt: The text prompt to send.
             attachments: Optional list of attachment dicts.
+            response_schema: Optional JSON schema the reply must conform to.
         """
+        kwargs: dict[str, Any] = {}
         if attachments:
-            await self._raw_session.send(prompt, attachments=attachments)
-        else:
-            await self._raw_session.send(prompt)
+            kwargs["attachments"] = attachments
+        if response_schema is not None:
+            kwargs["response_schema"] = response_schema
+        await self._raw_session.send(prompt, **kwargs)
 
     async def abort(self) -> None:
         """Abort the session."""

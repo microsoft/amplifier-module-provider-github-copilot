@@ -462,6 +462,50 @@ class TestRealApiProof:
         )
 
     @pytest.mark.asyncio
+    async def test_tool_choice_none_returns_text_not_tool_calls(
+        self,
+        live_client: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        real_model_discovery: None,
+    ) -> None:
+        """tool_choice="none" MUST give a text answer even when the prompt demands a tool.
+
+        With tools still offered, the model returned a tool call and no text.
+        The empty allowlist also means no SDK built-in (bash, list_agents) can
+        be called instead.
+
+        Contract: provider-protocol:complete:MUST:16
+        """
+        from amplifier_core import ChatRequest
+        from amplifier_core.message_models import Message, ToolSpec
+
+        provider = _make_live_provider(live_client, monkeypatch)
+        available = [model.id for model in await provider.list_models(filters={})]
+        model_id = next(mid for mid in available if mid != _AUTO_MODEL_ID)
+        tool = ToolSpec(
+            name="audit_echo",
+            description="Echo a string.",
+            parameters={"type": "object", "properties": {"value": {"type": "string"}}},
+        )
+        request = ChatRequest(
+            model=model_id,
+            messages=[
+                Message(
+                    role="user",
+                    content="Your only job: call audit_echo once with value ping, then say done.",
+                )
+            ],
+            tools=[tool],
+            tool_choice="none",
+        )
+
+        response = await provider.complete(request, _timeout_seconds=60.0)
+
+        assert not response.tool_calls, f"{model_id}: tool call despite tool_choice=none"
+        assert (response.text or "").strip(), f"{model_id}: no text answer"
+        assert response.finish_reason == "stop"
+
+    @pytest.mark.asyncio
     async def test_no_system_message_does_not_expose_sdk_agent_prompt(
         self,
         live_client: Any,
