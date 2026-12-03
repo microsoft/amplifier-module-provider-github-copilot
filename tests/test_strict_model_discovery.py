@@ -40,6 +40,11 @@ class ProcessExitedError(Exception):
     """SDK transport error stub, matching the existing translator's type name."""
 
 
+@pytest.fixture(autouse=True)
+def _instant_catalog_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(model_helpers, "_CATALOG_RETRY_DELAYS", (0, 0))
+
+
 @pytest.fixture
 def inventory_boundary(
     monkeypatch: pytest.MonkeyPatch, real_model_discovery: None
@@ -655,7 +660,9 @@ async def test_rpc_failures_raise_typed_errors_despite_all_legacy_caches(
 
     assert raised.value.__cause__ is error
     assert raised.value.provider == "github-copilot"
-    boundary.rpc_list.assert_awaited_once_with(boundary.request)
+    # Transient failures are retried within the bound; permanent ones are not.
+    assert boundary.rpc_list.await_count == (3 if raised.value.retryable else 1)
+    boundary.rpc_list.assert_awaited_with(boundary.request)
     assert_caches_untouched(boundary)
 
 
@@ -717,6 +724,8 @@ async def test_success_does_not_mask_later_failure_or_prevent_recovery(
     boundary.rpc_list.side_effect = [
         SimpleNamespace(models=[make_sdk_model_info(model_id="currently-available")]),
         TimeoutError("SDK timeout"),
+        TimeoutError("SDK timeout"),
+        TimeoutError("SDK timeout"),
         SimpleNamespace(models=[]),
     ]
 
@@ -724,7 +733,7 @@ async def test_success_does_not_mask_later_failure_or_prevent_recovery(
     with pytest.raises(LLMTimeoutError):
         await boundary.provider.list_models()
     assert await boundary.provider.list_models() == []
-    assert boundary.rpc_list.await_count == 3
+    assert boundary.rpc_list.await_count == 5
     assert_caches_untouched(boundary)
 
 

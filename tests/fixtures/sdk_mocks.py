@@ -497,7 +497,7 @@ class MockCopilotClientWrapper:
         session_class: type[MockSDKSession] = MockSDKSession,
         raise_on_send: Exception | None = None,
         raise_on_session: Exception | None = None,
-        model_list: list[dict[str, Any]] | None = None,
+        model_list: list[Any] | None = None,
         **session_kwargs: Any,
     ) -> None:
         """Initialize mock client wrapper.
@@ -593,7 +593,7 @@ class MockCopilotClientWrapper:
             # Always disconnect (matches production behavior)
             await self._session.disconnect()
 
-    async def list_models(self) -> list[dict[str, Any]]:
+    async def list_models(self) -> list[Any]:
         """Return configured model list or default.
 
         Matches CopilotClientWrapper.list_models() behavior.

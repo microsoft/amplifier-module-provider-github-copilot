@@ -325,7 +325,12 @@ class TestRealApiProof:
         monkeypatch: pytest.MonkeyPatch,
         real_model_discovery: None,
     ) -> None:
-        """No advertised per-model output limit is lost by SDK/provider translation."""
+        """Catalog limits shown to Amplifier match what the SDK advertises.
+
+        Context is the default-tier prompt budget, Max Output is the advertised
+        output limit, long= appears only for a larger long tier, and the
+        reasoning levels are passed through unchanged.
+        """
         from copilot.rpc import ModelsListRequest
 
         provider = _make_live_provider(live_client, monkeypatch)
@@ -338,7 +343,23 @@ class TestRealApiProof:
             if limits is None or not limits.max_output_tokens:
                 continue
             checked += 1
-            assert models[model.id].max_output_tokens == limits.max_output_tokens, model.id
+            shown = models[model.id]
+            assert shown.max_output_tokens == limits.max_output_tokens, model.id
+
+            prices = model.billing.token_prices if model.billing else None
+            default_budget = (prices and prices.max_prompt_tokens) or limits.max_prompt_tokens
+            if default_budget:
+                assert shown.context_window == default_budget, model.id
+            long_prices = prices.long_context if prices else None
+            long_budget = long_prices.max_prompt_tokens if long_prices else None
+            expect_long = bool(default_budget and long_budget and long_budget > default_budget)
+            has_long = any(c.startswith("long=") for c in shown.capabilities)
+            assert has_long == expect_long, model.id
+
+            efforts = getattr(model, "supported_reasoning_efforts", None)
+            if efforts:
+                levels = "reasoning=" + "/".join(efforts)
+                assert any(c.startswith(levels) for c in shown.capabilities), model.id
         assert checked > 0
 
     @pytest.mark.asyncio

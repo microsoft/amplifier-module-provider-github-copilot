@@ -112,7 +112,7 @@ def load_streaming_config() -> StreamingConfig:
 class BillingPolicy:
     """Conversion from Copilot metered AI units to USD.
 
-    Contract: streaming-contract:usage:MUST:6
+    Contract: streaming-contract:usage:MUST:6, sdk-boundary:ModelDiscovery:MUST:7
 
     GitHub meters Copilot usage in nano AI units (nano-AIU) and bills one AI
     credit per 10^9 nano-AIU at a list price of $0.01 USD per credit
@@ -123,6 +123,7 @@ class BillingPolicy:
 
     nano_aiu_per_credit: Decimal = Decimal(10) ** 9
     usd_per_credit: Decimal = Decimal("0.01")
+    tokens_per_million: int = 1_000_000
 
     def credits(self, nano_aiu: Decimal) -> Decimal:
         """Return AI credits for a nano-AIU amount."""
@@ -131,6 +132,10 @@ class BillingPolicy:
     def usd(self, nano_aiu: Decimal) -> Decimal:
         """Return the list-price USD value for a nano-AIU amount."""
         return self.credits(nano_aiu) * self.usd_per_credit
+
+    def usd_per_million_tokens(self, credits_per_batch: Decimal, batch_size: int) -> Decimal:
+        """Return USD per million tokens for a catalog price in credits per batch."""
+        return credits_per_batch * self.usd_per_credit * self.tokens_per_million / batch_size
 
 
 @functools.lru_cache(maxsize=1)

@@ -77,7 +77,7 @@ from .fake_tool_detection import (
 
 # Model discovery and cache (dynamic SDK fetch)
 from .model_cache import read_cache
-from .models import discover_and_map_models
+from .models import discover_and_map_models, fetch_models
 
 # Observability module for hook event emission (separation of concerns)
 from .observability import (
@@ -561,9 +561,11 @@ class GitHubCopilotProvider:
         self._pending_emit_tasks: set[asyncio.Task[Any]] = set()
         # In-memory capability cache for the reasoning_effort gate hot path.
         # Kept separate from the authentic catalog; lazily populated by the first
-        # _lookup_copilot_model_info() call. None means "never populated";
-        # an empty list means "looked up disk, nothing there".
+        # _lookup_copilot_model_info() call or the first completion. None means
+        # "never populated"; an empty list means "looked up disk, nothing there".
         self._copilot_models_cache: list[CopilotModelInfo] | None = None
+        # One catalog attempt per instance (see _warm_model_metadata).
+        self._model_metadata_attempted = False
         # Contract: provider-protocol:complete:MUST:14
         # Provider-level reasoning_effort default, resolved lazily at call time
         # against the per-call model (mirrors _enable_long_context); the
@@ -841,17 +843,20 @@ class GitHubCopilotProvider:
             if self._add_cost:
                 self._add_cost(cost)
 
+        # Contract: provider-protocol:complete:MUST:16. After every pre-flight
+        # check (they raise before any SDK call) and bounded by the completion
+        # timeout so a stalled catalog cannot hold the call.
+        configured_timeout = kwargs.get(
+            "_timeout_seconds",
+            self.config.get("timeout", self._provider_config.defaults["timeout"]),
+        )
+        timeout_seconds = None if configured_timeout is None else float(configured_timeout)
+        await self._warm_model_metadata(timeout_seconds)
+
         # Create lifecycle context for observability (handles timing)
         # raw=self._raw passes per-instance flag parsed once in __init__
         async with llm_lifecycle(self.coordinator, model, raw=self._raw) as ctx:
             # Real SDK path: use client wrapper with STREAMING
-            # Three-Medium: timeout from YAML config
-            configured_timeout = kwargs.get(
-                "_timeout_seconds",
-                self.config.get("timeout", self._provider_config.defaults["timeout"]),
-            )
-            timeout_seconds = None if configured_timeout is None else float(configured_timeout)
-
             retry_config = self._retry_config
 
             # Emit llm:request event (contract: observability:Events:MUST:2)
@@ -1168,6 +1173,36 @@ class GitHubCopilotProvider:
                 config.max_delay_ms * config.overloaded_delay_multiplier,
             )
         return delay_ms
+
+    async def _warm_model_metadata(self, timeout_seconds: float | None) -> None:
+        """Load per-model limits from the SDK catalog before the first inference.
+
+        ``get_info()`` and the reasoning-effort gate read these limits
+        synchronously, so they report generic fallbacks until something fills the
+        in-memory cache. One attempt per provider instance, bounded by the
+        completion timeout. A failure is non-fatal: the completion proceeds and
+        the existing disk/fallback lookup applies. ``list_models()`` stays a
+        fresh, cache-free probe.
+
+        Contract: provider-protocol:complete:MUST:16
+        """
+        if self._model_metadata_attempted or self._copilot_models_cache:
+            return
+        self._model_metadata_attempted = True
+        try:
+            models = await asyncio.wait_for(fetch_models(self._client), timeout_seconds)
+        except asyncio.CancelledError:
+            # A cancelled attempt did not learn anything: let the next call retry.
+            # Contract: error-hierarchy:AbortError:MUST:1
+            self._model_metadata_attempted = False
+            raise AbortError("Request cancelled", provider=PROVIDER_ID) from None
+        except Exception as exc:
+            from .security_redaction import redact_sensitive_text
+
+            logger.debug("[PROVIDER] Model metadata unavailable: %s", redact_sensitive_text(exc))
+            return
+        if models:
+            self._copilot_models_cache = models
 
     def _lookup_copilot_model_info(self, model_id: str) -> CopilotModelInfo | None:
         """Resolve the capability descriptor for ``model_id`` without forcing

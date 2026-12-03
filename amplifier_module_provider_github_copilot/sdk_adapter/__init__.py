@@ -26,6 +26,8 @@ from .event_helpers import (
 from .extract import extract_event_fields
 from .model_translation import (
     CopilotModelInfo,
+    ModelPricing,
+    TokenRates,
     resolve_effective_window,
     sdk_model_to_copilot_model,
 )
@@ -67,6 +69,8 @@ __all__ = [
     "extract_attachments_from_chat_request",  # Request attachment extraction
     "convert_image_block_to_blob_attachment",
     "CopilotModelInfo",  # Domain type: SDK model → domain model
+    "ModelPricing",  # Domain type: catalog list prices
+    "TokenRates",  # Domain type: one pricing tier
     "sdk_model_to_copilot_model",  # Translation: SDK ModelInfo → CopilotModelInfo
     "resolve_effective_window",  # Tier-aware prompt-budget selector
 ]

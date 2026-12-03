@@ -1,9 +1,10 @@
 # Contract: SDK Boundary (The Membrane)
 
 ## Version
-- **Current:** 1.19 (SDK `microsoft-copilot-sdk` 2.0.6 - distribution renamed; `CopilotClient` requires `mode` and takes a spawned-stdio `runtime=`; `create_session` options are grouped; `copilot.generated.*` is private)
+- **Current:** 1.20 (SDK `microsoft-copilot-sdk` 2.0.6 - distribution renamed; `CopilotClient` requires `mode` and takes a spawned-stdio `runtime=`; `create_session` options are grouped; `copilot.generated.*` is private)
 - **Module Reference:** amplifier_module_provider_github_copilot/sdk_adapter/
 - **Status:** Non-Negotiable Constraint
+- **Update (v1.20):** 2026-12-03 - ModelDiscovery:MUST:7 added: the catalog's own list prices (`billing.token_prices`) are translated to `ModelPricing` and exposed as `pricing_details` (plus core `pricing` for single-rate models), so `amplifier provider models` shows a price. Models without a complete price set (for example `auto`, whose price depends on the model it resolves to) stay unpriced.
 - **Update (v1.19):** 2026-12-03 - Config:MUST:7 added: every option of the SDK's `create_session` is classified as set by the provider or waived with a named reason, and a test fails on any option that is not classified. Before this, MinimalMode pinned the options already known to be mode-gated, so a new SDK option with a permissive default could pass unnoticed. No behavior change.
 - **Update (v1.18):** 2026-12-03 - Models:MUST:1 wording corrected: `CopilotClient.list_models()` has returned `max_output_tokens` since SDK 1.0.29, so it no longer "loses" the limit. The provider keeps the typed `rpc.models.list()` call because `list_models()` memoizes and cannot serve the `force_refresh` probe. No behavior change.
 - **Update (v1.17):** 2026-12-02 - SDK moved from `github-copilot-sdk` 1.0.35 to `microsoft-copilot-sdk` 2.0.6 (same `copilot` import package; the two distributions collide on `site-packages/copilot`, so uninstall the old one first). (1) Import Quarantine: the `copilot.generated.*` package is now private (`copilot._generated`); the public `copilot.rpc` re-exports what the membrane needs (`PermissionDecisionReject`, `ModelCapabilitiesOverrideLimits`, `ModelsListRequest`), so the `copilot.generated` carve-out is gone and no generated import is permitted. `ModelLimitsOverride` is replaced by `ModelCapabilitiesOverrideLimits`. (2) `CopilotClient.__init__` is keyword-only and `mode` is required; the provider passes `mode="coding-agent"` (was `copilot-cli`) and a spawned-stdio `runtime=` built by the membrane helper `make_spawned_runtime()` (`RuntimeConnection.for_spawned_stdio(env=..., base_directory=...)`), `observability={"log_level": ...}`, and `github={"token": ...}` when a token resolves. The 2.0 default runtime is in-process, so the explicit spawned runtime is what keeps the scrubbed env, the process id, and the bounded stop. (3) `create_session` options are grouped; each flat kwarg named in this contract maps to its group as listed in the MinimalMode and ToolForwarding sections (for example `available_tools` -> `tools.available_tools`, `on_permission_request` -> `permissions.on_request`, `reasoning_effort` and `model_capabilities` -> `inference`). (4) ToolForwarding: `copilot.tools.Tool` gained `exposure` and `only_overrides_built_in_tool`, which the SDK reads when building the wire definition; `SDKToolWrapper` mirrors both with SDK defaults (`None` / `False`). (5) Model translation reads the prompt budget from `billing.token_prices.max_prompt_tokens` (was `context_max`). (6) `SessionEventType` gained three members, all DROP in `events.yaml`. (7) MinimalMode:MUST:19 added: a live canary proves the runtime loads no instruction or skill files from the working directory. (8) The hand-written `typings/copilot` stubs are removed: the SDK ships `py.typed`, the stubs had drifted from the real surface, and pyright results are identical without them. SDKSurface:MUST:2 (`ReasoningEffort` identity) and MUST:5 (`workspace_path` cached property) only kept those stubs honest, so both are retired. (9) MinimalMode:MUST:20 added: `instructions.skip_custom_instructions=True`. The SDK defaults it only in `mode="empty"`. Repro with the pin off, no system message, a working directory holding `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md` each with a distinct marker word, and the prompt "What is 2+2? Reply with just the number.": `claude-sonnet-5.5` echoed all three markers in 5 of 5 runs and `auto` in 4 of 5; with the pin on, every run answered "4". A request that carries a system message did not show the leak. (10) Binary Resolution retired: the 2.0 wheel is pure Python with no `copilot/bin`, and the SDK downloads, verifies and marks its own runtime executable on first client start (cached under `~/.cache/copilot-sdk`). Clauses MUST:1-9 describe a pre-start locate-and-chmod step that no longer has a binary to act on, so the step, its helpers (`_permissions.py`, `_spec_utils.py`, and all of `_platform.py` except `is_pytest_running`) and their tests are removed. MUST:10 (typed errors are not re-translated) is unchanged. Clause numbers are not reused.
@@ -671,6 +672,7 @@ and turns red if the live SDK surface drifts.
 | `sdk-boundary:ModelDiscovery:MUST:1` | Fetches from SDK typed rpc.models.list() API |
 | `sdk-boundary:ModelDiscovery:MUST:2` | Translates SDK → CopilotModelInfo |
 | `sdk-boundary:ModelDiscovery:MUST:3` | Translates CopilotModelInfo → amplifier_core.ModelInfo |
+| `sdk-boundary:ModelDiscovery:MUST:7` | Translates catalog prices to `ModelPricing` / `pricing_details` |
 | `sdk-boundary:ModelDiscovery:MUST_NOT:1` | No hardcoded model lists |
 
 ### SDK API Assumptions (SDK 2.0.6)
@@ -706,6 +708,14 @@ Model discovery MUST fetch models dynamically from the SDK backend. The provider
    Preserve advertised output limits.
 6. **MUST** retain cancellation, initialization readiness, bounded exactly-once
    close of a stalled startup, and external SDK client ownership.
+7. **MUST** translate `billing.token_prices` to `ModelPricing` in the adapter:
+   USD per million tokens at list price (SDK prices are AI credits per
+   `batch_size` tokens; the credit rate is `BillingPolicy`). A `long_context`
+   block with identical rates is not a tier. A tier with different rates uses
+   the default `max_prompt_tokens` as its threshold. A model with a single
+   cache-write price reports it for both cache-write columns. A missing,
+   partial or thresholdless price set is `None`; a price is never inferred.
+   Promotional discounts are not applied.
 
 ### Type Translation Chain
 
@@ -740,6 +750,7 @@ class CopilotModelInfo:
     supports_reasoning_effort: bool = False
     context_window_default: int = 0   # prompt budget: billing.token_prices.max_prompt_tokens OR limits.max_prompt_tokens OR static; 0 => use context_window
     context_window_long: int = 0      # long-tier prompt budget: billing.token_prices.long_context.max_prompt_tokens OR context_window_default; 0 => no long tier
+    pricing: ModelPricing | None = None  # list prices from billing.token_prices (USD per million); None => unknown
 
 # context_window_default / context_window_long are populated from SDK billing.
 # Old 1.0 caches are invalidated because they lack reliable output limits.
@@ -766,6 +777,7 @@ max_output_tokens = capabilities.limits.max_output_tokens
 | `sdk-boundary:ModelDiscovery:MUST:1` | Fetches from SDK API | `test_models.py::test_fetch_calls_sdk_list_models` |
 | `sdk-boundary:ModelDiscovery:MUST:2` | Translates SDK → CopilotModelInfo | `test_models.py::test_copilot_model_to_internal_extracts_limits` |
 | `sdk-boundary:ModelDiscovery:MUST:3` | Translates CopilotModelInfo → amplifier_core.ModelInfo | `test_models.py::test_to_amplifier_model_info_maps_all_fields` |
+| `sdk-boundary:ModelDiscovery:MUST:7` | Translates catalog prices | `test_models.py::TestCatalogPricing` |
 | `sdk-boundary:ModelDiscovery:MUST_NOT:1` | No hardcoded lists | `test_models.py::test_no_hardcoded_model_list` |
 
 ---
