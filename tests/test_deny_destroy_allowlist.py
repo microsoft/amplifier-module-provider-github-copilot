@@ -66,12 +66,12 @@ class TestToolSuppressionWithTools:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert "available_tools" in kwargs, (
-            "ToolSuppression:MUST:1 — create_session must include available_tools"
+        assert "available_tools" in kwargs["tools"], (
+            "ToolSuppression:MUST:1 — create_session must include tools.available_tools"
         )
-        assert kwargs["available_tools"] == ["amplifier_search", "amplifier_execute"], (
+        assert kwargs["tools"]["available_tools"] == ["amplifier_search", "amplifier_execute"], (
             f"ToolSuppression:MUST:1 — available_tools must equal tool names, "
-            f"got {kwargs['available_tools']}"
+            f"got {kwargs['tools']['available_tools']}"
         )
 
     @pytest.mark.asyncio
@@ -92,9 +92,9 @@ class TestToolSuppressionWithTools:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert kwargs["available_tools"] == ["my_tool"], (
+        assert kwargs["tools"]["available_tools"] == ["my_tool"], (
             f"ToolSuppression:MUST:1 — single tool should create single-item list, "
-            f"got {kwargs['available_tools']}"
+            f"got {kwargs['tools']['available_tools']}"
         )
 
 
@@ -155,12 +155,12 @@ class TestToolSuppressionNoTools:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert "available_tools" in kwargs, (
+        assert "available_tools" in kwargs["tools"], (
             "ToolSuppression:MUST:3 — available_tools must be set even without tools"
         )
-        assert kwargs["available_tools"] == [], (
+        assert kwargs["tools"]["available_tools"] == [], (
             f"ToolSuppression:MUST:3 — available_tools must be [] when no tools, "
-            f"got {kwargs['available_tools']}"
+            f"got {kwargs['tools']['available_tools']}"
         )
 
     @pytest.mark.asyncio
@@ -173,7 +173,7 @@ class TestToolSuppressionNoTools:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert kwargs["available_tools"] == [], (
+        assert kwargs["tools"]["available_tools"] == [], (
             "ToolSuppression:MUST:3 — tools=None must produce available_tools=[]"
         )
 
@@ -206,9 +206,9 @@ class TestAllowlistContainsOnlyAmplifierTools:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         expected_names = ["tool_a", "tool_b", "tool_c"]
-        assert kwargs["available_tools"] == expected_names, (
+        assert kwargs["tools"]["available_tools"] == expected_names, (
             f"Allowlist:MUST:1 — available_tools must exactly match provided tools, "
-            f"expected {expected_names}, got {kwargs['available_tools']}"
+            f"expected {expected_names}, got {kwargs['tools']['available_tools']}"
         )
 
 
@@ -248,7 +248,7 @@ class TestAllowlistExcludesSDKBuiltins:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        available = kwargs["available_tools"]
+        available = kwargs["tools"]["available_tools"]
 
         for builtin in self.SDK_BUILTINS:
             assert builtin not in available, (
@@ -277,7 +277,7 @@ class TestAllowlistExcludesSDKBuiltins:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        available = kwargs["available_tools"]
+        available = kwargs["tools"]["available_tools"]
 
         # Should only contain our tool
         assert available == ["amplifier_tool"], (
@@ -315,6 +315,6 @@ class TestAllowlistExcludesSDKBuiltins:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         # This is the Amplifier tool 'bash', not the SDK built-in
-        assert "bash" in kwargs["available_tools"], (
+        assert "bash" in kwargs["tools"]["available_tools"], (
             "Allowlist:MUST:2 — Amplifier tool named 'bash' should be in allowlist"
         )

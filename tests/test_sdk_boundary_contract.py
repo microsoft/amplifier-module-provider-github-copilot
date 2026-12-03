@@ -43,8 +43,10 @@ class TestSessionConfigContract:
         config = mock_client.last_config
         # Contract v1.2: available_tools MUST be set (not omitted)
         # When no tools provided, available_tools=[] prevents SDK built-ins from appearing
-        assert "available_tools" in config, "available_tools MUST be set"
-        assert config["available_tools"] == [], "available_tools MUST be [] when no tools"
+        assert "available_tools" in config["tools"], "available_tools MUST be set"
+        assert config["tools"]["available_tools"] == [], (
+            "available_tools MUST be [] when no tools"
+        )
 
     @pytest.mark.asyncio
     async def test_available_tools_allowlist_when_tools_provided(self) -> None:
@@ -72,8 +74,8 @@ class TestSessionConfigContract:
 
         config = mock_client.last_config
         # available_tools should be set to the allowlist of tool names
-        assert "available_tools" in config, "available_tools MUST be set"
-        assert config["available_tools"] == ["search", "write_file"], (
+        assert "available_tools" in config["tools"], "available_tools MUST be set"
+        assert config["tools"]["available_tools"] == ["search", "write_file"], (
             "available_tools must be the list of tool names"
         )
 
@@ -98,8 +100,8 @@ class TestSessionConfigContract:
         assert config["system_message"]["content"] == "You are the Amplifier assistant."
 
     @pytest.mark.asyncio
-    async def test_system_message_absent_when_not_provided(self) -> None:
-        """No system_message key when caller doesn't provide one."""
+    async def test_system_message_replaced_with_empty_when_not_provided(self) -> None:
+        """No caller system message still sends replace mode, so the SDK persona never leaks."""
         # Contract: sdk-boundary:Config:MUST:2
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
@@ -108,7 +110,7 @@ class TestSessionConfigContract:
             pass
 
         config = mock_client.last_config
-        assert "system_message" not in config
+        assert config["system_message"] == {"mode": "replace", "content": ""}
 
     @pytest.mark.asyncio
     async def test_permission_handler_always_set(self) -> None:
@@ -123,8 +125,7 @@ class TestSessionConfigContract:
             pass
 
         config = mock_client.last_config
-        assert "on_permission_request" in config
-        assert callable(config["on_permission_request"])
+        assert callable(config["permissions"]["on_request"])
 
     @pytest.mark.asyncio
     async def test_streaming_always_enabled(self) -> None:
@@ -137,7 +138,7 @@ class TestSessionConfigContract:
             pass
 
         config = mock_client.last_config
-        assert config["streaming"] is True
+        assert config["events"]["streaming"] is True
 
     @pytest.mark.asyncio
     async def test_model_passed_through(self) -> None:
@@ -170,7 +171,9 @@ class TestSessionConfigContract:
         # Verify deny hook was passed via session config
         config = mock_client.last_config
         assert "hooks" in config, "session config must include 'hooks' key"
-        assert "on_pre_tool_use" in config["hooks"], "hooks must include 'on_pre_tool_use'"
+        assert "on_pre_tool_use" in config["hooks"]["handlers"], (
+            "hooks must include 'on_pre_tool_use'"
+        )
 
 
 class TestToolForwardingContract:
@@ -199,9 +202,9 @@ class TestToolForwardingContract:
             pass
 
         config = mock_client.last_config
-        assert "tools" in config, "tools MUST be in session_config"
+        assert "definitions" in config["tools"], "tools MUST be in session_config"
         # Verify tools are forwarded (count matches)
-        assert len(config["tools"]) == len(tools), "All tools MUST be forwarded"
+        assert len(config["tools"]["definitions"]) == len(tools), "All tools MUST be forwarded"
 
     @pytest.mark.asyncio
     async def test_tools_converted_to_sdk_format(self) -> None:
@@ -230,10 +233,10 @@ class TestToolForwardingContract:
             pass
 
         config = mock_client.last_config
-        assert "tools" in config, "tools MUST be in session_config"
+        assert "definitions" in config["tools"], "tools MUST be in session_config"
 
         # Verify each tool has SDK-required attributes
-        for tool in config["tools"]:
+        for tool in config["tools"]["definitions"]:
             # Verify values are correct
             assert tool.name == "bash"
             assert tool.description == "Run shell commands"
@@ -284,11 +287,11 @@ class TestToolForwardingContract:
             pass
 
         config = mock_client.last_config
-        assert "tools" in config, "tools MUST be in session_config"
-        assert len(config["tools"]) == 2, "All ToolSpec objects MUST be converted"
+        definitions = config["tools"]["definitions"]
+        assert len(definitions) == 2, "All ToolSpec objects MUST be converted"
 
         # Verify SDK-required attributes are present
-        tool = config["tools"][0]
+        tool = definitions[0]
         assert tool.name == "bash"
         assert tool.description == "Run shell commands"
         assert tool.parameters == {"type": "object", "properties": {}}
@@ -301,27 +304,22 @@ class TestToolForwardingContract:
         assert tool.metadata is None, "metadata MUST default to None (v1.0.7 wire parity)"
         assert tool.is_terminal is False, "is_terminal MUST default to False (v1.0.15 wire parity)"
 
-    def test_wrapper_survives_sdk_v102_tool_definition_build(self) -> None:
-        """Reproduce the EXACT attribute-read loop SDK v1.0.2 uses to build tool
-        definitions, proving SDKToolWrapper exposes every attribute the SDK reads.
+    def test_wrapper_exposes_every_sdk_tool_field(self) -> None:
+        """SDKToolWrapper MUST expose every field of the SDK's ``Tool`` dataclass.
 
         Contract: sdk-boundary:ToolForwarding:MUST:2
 
-        SDK v1.0.2 ``copilot/client.py`` builds the wire definition with::
-
-            definition = {"name": tool.name, "description": tool.description}
-            if tool.parameters: definition["parameters"] = tool.parameters
-            if tool.overrides_built_in_tool: definition["overridesBuiltInTool"] = True
-            if tool.skip_permission: definition["skipPermission"] = True
-            if tool.defer is not None: definition["defer"] = tool.defer
-
-        v1.0.2 ADDED the ``tool.defer`` access. A wrapper missing ``defer`` raises
-        ``AttributeError`` on every tool-forwarding turn — a real production break
-        the mocked unit/contract suite and the (tool-less) live smoke tests do not
-        exercise. This test pins the wrapper against that exact access sequence so a
-        future SDK attribute addition fails loudly here, and asserts the v1.0.1 wire
-        shape is preserved (no ``defer`` key emitted when ``defer is None``).
+        The SDK reads each ``Tool`` attribute when it builds the wire definition
+        (``copilot/session.py``). A wrapper missing one raises ``AttributeError``
+        on every tool-forwarding turn, which the mocked suite and the tool-less
+        live smoke tests do not exercise. Each SDK release that adds a ``Tool``
+        field (``defer``, ``metadata``, ``is_terminal``, ``exposure``, ...) fails
+        here first.
         """
+        import dataclasses
+
+        from copilot.tools import Tool  # type: ignore[import-untyped]
+
         from amplifier_module_provider_github_copilot.sdk_adapter.types import (
             convert_tools_for_sdk,
         )
@@ -330,154 +328,28 @@ class TestToolForwardingContract:
             {"name": "bash", "description": "Run shell commands", "parameters": {"type": "object"}},
             {"name": "read_file", "description": "Read a file", "parameters": None},
         ]
-        wrappers = convert_tools_for_sdk(tools)
+        sdk_fields = {f.name: f for f in dataclasses.fields(Tool)}  # pyright: ignore[reportArgumentType]
 
-        for tool in wrappers:
-            # Verbatim replication of the SDK v1.0.2 definition-build loop. If the
-            # wrapper is missing any read attribute this raises AttributeError,
-            # exactly as the live runtime did before `defer` was added.
-            definition: dict[str, object] = {
-                "name": tool.name,
-                "description": tool.description,
-            }
-            if tool.parameters:
-                definition["parameters"] = tool.parameters
-            if tool.overrides_built_in_tool:
-                definition["overridesBuiltInTool"] = True
-            if tool.skip_permission:
-                definition["skipPermission"] = True
-            if tool.defer is not None:
-                definition["defer"] = tool.defer
+        for wrapper in convert_tools_for_sdk(tools):
+            missing = sorted(name for name in sdk_fields if not hasattr(wrapper, name))
+            assert not missing, f"SDKToolWrapper lacks SDK Tool attributes: {missing}"
 
-            # v1.0.1 wire parity: defer defaults to None, so the key is omitted.
-            assert "defer" not in definition, (
-                "defer=None MUST omit the 'defer' wire key (v1.0.1 parity)"
-            )
-            # Non-vacuous: the wire key MUST be present (== True) when the wrapper
-            # flag is set and ABSENT (== None via .get) when it is not — verifying
-            # the converter -> wire mapping, not merely re-asserting the literal
-            # True we just wrote one line above.
-            assert definition.get("overridesBuiltInTool") == (
-                True if tool.overrides_built_in_tool else None
-            )
-
-    def test_wrapper_survives_sdk_v107_tool_definition_build(self) -> None:
-        """Reproduce the EXACT attribute-read loop SDK v1.0.7 uses to build tool
-        definitions, proving SDKToolWrapper exposes ``metadata`` and preserves the
-        pre-v1.0.7 wire shape when it is None.
-
-        Contract: sdk-boundary:ToolForwarding:MUST:2
-
-        SDK v1.0.7 ``copilot/client.py`` extends the v1.0.2 loop with a trailing
-        ``tool.metadata`` read, in BOTH create_session (client.py:2182-2183) and
-        resume (client.py:2858-2859), immediately after the ``defer`` read::
-
-            if tool.defer is not None: definition["defer"] = tool.defer
-            if tool.metadata is not None: definition["metadata"] = tool.metadata
-
-        v1.0.7 ADDED the ``tool.metadata`` access. A wrapper missing ``metadata``
-        raises ``AttributeError`` on every tool-forwarding turn — the exact failure
-        the ``defer`` field caused at v1.0.2. This test pins the wrapper against the
-        v1.0.7 access sequence so a future regression fails loudly here, and asserts
-        the pre-v1.0.7 wire shape is preserved (no ``metadata`` key emitted when
-        ``metadata is None``, which is the provider's steady state — kernel-layer
-        execution carries no provider-side tool metadata).
-        """
-        from amplifier_module_provider_github_copilot.sdk_adapter.types import (
-            convert_tools_for_sdk,
-        )
-
-        tools: list[dict[str, object]] = [
-            {"name": "bash", "description": "Run shell commands", "parameters": {"type": "object"}},
-            {"name": "read_file", "description": "Read a file", "parameters": None},
-        ]
-        wrappers = convert_tools_for_sdk(tools)
-
-        for tool in wrappers:
-            # Verbatim replication of the SDK v1.0.7 definition-build loop. If the
-            # wrapper is missing any read attribute this raises AttributeError,
-            # exactly as the live runtime did before `metadata` was added.
-            definition: dict[str, object] = {
-                "name": tool.name,
-                "description": tool.description,
-            }
-            if tool.parameters:
-                definition["parameters"] = tool.parameters
-            if tool.overrides_built_in_tool:
-                definition["overridesBuiltInTool"] = True
-            if tool.skip_permission:
-                definition["skipPermission"] = True
-            if tool.defer is not None:
-                definition["defer"] = tool.defer
-            if tool.metadata is not None:
-                definition["metadata"] = tool.metadata
-
-            # v1.0.6 wire parity: metadata defaults to None, so the key is omitted
-            # and the tool-forwarding payload is byte-identical to pre-v1.0.7.
-            assert "metadata" not in definition, (
-                "metadata=None MUST omit the 'metadata' wire key (v1.0.6 wire parity)"
-            )
-
-    def test_wrapper_survives_sdk_v1015_tool_definition_build(self) -> None:
-        """Reproduce the EXACT attribute-read loop SDK v1.0.15 uses to build tool
-        definitions, proving SDKToolWrapper exposes ``is_terminal`` and preserves
-        the pre-v1.0.15 wire shape when it is False.
-
-        Contract: sdk-boundary:ToolForwarding:MUST:2
-
-        SDK v1.0.15 ``copilot/client.py`` extends the v1.0.7 loop with a trailing
-        ``tool.is_terminal`` read, in BOTH create_session and resume, immediately
-        after the ``metadata`` read::
-
-            if tool.metadata is not None: definition["metadata"] = tool.metadata
-            if tool.is_terminal: definition["isTerminal"] = True
-
-        v1.0.15 ADDED the ``tool.is_terminal`` access. A wrapper missing
-        ``is_terminal`` raises ``AttributeError`` on every tool-forwarding turn,
-        the same failure ``defer`` (v1.0.2) and ``metadata`` (v1.0.7) caused. This
-        test pins the wrapper against the v1.0.15 access sequence and asserts no
-        ``isTerminal`` key is emitted: the provider never asks the runtime to end
-        the turn on a tool call, because Amplifier's orchestrator owns tool
-        execution (deny-destroy:NoExecution:MUST:3).
-        """
-        from amplifier_module_provider_github_copilot.sdk_adapter.types import (
-            convert_tools_for_sdk,
-        )
-
-        tools: list[dict[str, object]] = [
-            {"name": "bash", "description": "Run shell commands", "parameters": {"type": "object"}},
-            {"name": "read_file", "description": "Read a file", "parameters": None},
-        ]
-        wrappers = convert_tools_for_sdk(tools)
-
-        for tool in wrappers:
-            # Verbatim replication of the SDK v1.0.15 definition-build loop. If the
-            # wrapper is missing any read attribute this raises AttributeError,
-            # exactly as the live runtime would without `is_terminal`.
-            definition: dict[str, object] = {
-                "name": tool.name,
-                "description": tool.description,
-            }
-            if tool.parameters:
-                definition["parameters"] = tool.parameters
-            if tool.overrides_built_in_tool:
-                definition["overridesBuiltInTool"] = True
-            if tool.skip_permission:
-                definition["skipPermission"] = True
-            if tool.defer is not None:
-                definition["defer"] = tool.defer
-            if tool.metadata is not None:
-                definition["metadata"] = tool.metadata
-            if tool.is_terminal:
-                definition["isTerminal"] = True
-
-            # v1.0.7 wire parity: is_terminal defaults to False, so the key is
-            # omitted and the tool-forwarding payload is byte-identical to
-            # pre-v1.0.15.
-            assert "isTerminal" not in definition, (
-                "is_terminal=False MUST omit the 'isTerminal' wire key (v1.0.7 wire parity)"
-            )
-
+            # Amplifier owns tool execution: every optional hint stays at the SDK
+            # default so the wire definition omits its key.
+            for name in (
+                "defer",
+                "metadata",
+                "is_terminal",
+                "namespace",
+                "idempotent",
+                "exposure",
+                "only_overrides_built_in_tool",
+                "skip_permission",
+            ):
+                assert getattr(wrapper, name) == sdk_fields[name].default, (
+                    f"{name} MUST keep the SDK default so the wire key is omitted"
+                )
+            assert wrapper.handler is None
     @pytest.mark.asyncio
     async def test_execute_sdk_completion_accepts_tools_param(self) -> None:
         """_execute_sdk_completion MUST forward tools to SDK session.
@@ -519,8 +391,8 @@ class TestToolForwardingContract:
         assert len(mock_client.last_tools) == 1, "Exactly one tool MUST be forwarded"
 
     @pytest.mark.asyncio
-    async def test_tools_none_when_not_provided(self) -> None:
-        """No tools key when caller doesn't provide tools."""
+    async def test_no_definitions_when_tools_not_provided(self) -> None:
+        """No custom tool definitions when caller doesn't provide tools."""
         # Contract: sdk-boundary:Session:MUST:1
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
@@ -529,11 +401,13 @@ class TestToolForwardingContract:
             pass
 
         config = mock_client.last_config
-        assert "tools" not in config, "tools key should be absent when not provided"
+        assert "definitions" not in config["tools"], (
+            "tool definitions should be absent when not provided"
+        )
 
     @pytest.mark.asyncio
     async def test_tools_and_available_tools_not_conflated(self) -> None:
-        """tools (custom) and available_tools (built-in allowlist) are separate.
+        """definitions (custom) and available_tools (built-in allowlist) are separate.
 
         Contract: sdk-boundary:ToolForwarding:MUST:4
 
@@ -551,34 +425,19 @@ class TestToolForwardingContract:
         async with wrapper.session(model="gpt-4o", tools=tools):
             pass
 
-        config = mock_client.last_config
+        group = mock_client.last_config["tools"]
         # available_tools SHOULD be set to just the Amplifier tool names
-        assert "available_tools" in config, "available_tools MUST be set to allowlist"
-        assert config["available_tools"] == ["bash"], (
+        assert group["available_tools"] == ["bash"], (
             "available_tools must equal Amplifier tool names"
         )
-        # tools should be custom tools (converted to SDK-compatible format)
-        sdk_tools = config["tools"]
+        # definitions should be custom tools (converted to SDK-compatible format)
+        sdk_tools = group["definitions"]
         assert len(sdk_tools) == len(tools), "All custom tools MUST be forwarded"
         assert sdk_tools[0].name == "bash", "Tool name MUST be preserved"
 
 
 class TestConfigInvariants:
     """Configuration invariants that must ALWAYS hold."""
-
-    # available_tools removed - Bug #1 fix: setting it to [] was disabling all tools
-    INVARIANTS: dict[str, object] = {
-        "streaming": True,  # Required for event capture
-        "available_tools": [],  # Contract v1.2: MUST be set (empty when no tools)
-    }
-
-    # Fields that must NOT be present (were for Bug #1 fix, now obsolete)
-    # Contract v1.2 corrected: available_tools MUST be set, not absent
-    ABSENT_INVARIANTS: list[str] = []
-
-    CALLABLE_INVARIANTS = [
-        "on_permission_request",  # Always set
-    ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("model", ["gpt-4", "gpt-4o", "claude-sonnet-4", None])
@@ -596,16 +455,11 @@ class TestConfigInvariants:
             pass
 
         config = mock_client.last_config
-        for key, expected in self.INVARIANTS.items():
-            assert config.get(key) == expected, (
-                f"Invariant violated: {key} should be {expected!r}, got {config.get(key)!r}"
-            )
-        for key in self.ABSENT_INVARIANTS:
-            assert key not in config, f"Absent invariant violated: {key} must NOT be in config"
-        for key in self.CALLABLE_INVARIANTS:
-            assert key in config and callable(config[key]), (
-                f"Callable invariant violated: {key} must be present and callable"
-            )
+        # Streaming is required for event capture; available_tools MUST be set
+        # (empty when no tools) so SDK built-ins stay hidden.
+        assert config["events"]["streaming"] is True
+        assert config["tools"]["available_tools"] == []
+        assert callable(config["permissions"]["on_request"])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -634,72 +488,296 @@ class TestConfigInvariants:
         config = mock_client.last_config
         # Contract v1.2: available_tools MUST be set (not omitted)
         # When no tools provided, available_tools=[] prevents SDK built-ins
-        assert "available_tools" in config
-        assert config["available_tools"] == []
-        assert config.get("streaming") is True
+        assert config["tools"]["available_tools"] == []
+        assert config["events"]["streaming"] is True
 
     @pytest.mark.asyncio
     async def test_no_unexpected_keys_in_config(self) -> None:
-        """Session config should only contain known SDK keys.
+        """Session config should only contain known SDK option groups.
 
         Guards against typos or wrong key names that SDK silently ignores.
-        SDK ref: copilot/types.py SessionConfig fields
+        Every top-level key is a keyword of ``CopilotClient.create_session``;
+        nested keys are pinned in test_sdk_assumptions.py.
         """
         # Contract: sdk-boundary:Config:MUST:6
-        KNOWN_SDK_KEYS = {
-            "session_id",
-            "client_name",
-            "model",
-            "reasoning_effort",
-            "tools",
-            "system_message",
-            "available_tools",
-            "excluded_tools",
-            "on_permission_request",
-            "on_user_input_request",
-            "hooks",
-            "working_directory",
-            "provider",
-            "streaming",
-            "mcp_servers",
-            "custom_agents",
-            "agent",
-            "config_dir",
-            "skill_directories",
-            "disabled_skills",
-            "infinite_sessions",
-            "on_event",
-            "enable_config_discovery",
-            "commands",
-            # MUST:7-15 b10 defense-in-depth pins (sdk-boundary v1.10).
-            "enable_session_store",
-            "enable_skills",
-            "enable_file_hooks",
-            "enable_host_git_operations",
-            "enable_on_demand_instruction_discovery",
-            "skip_embedding_retrieval",
-            "embedding_cache_storage",
-            "enable_session_telemetry",
-            "mcp_oauth_token_storage",
-            # MUST:16 — v1.0.2 mode-gated 'memory' pin (sdk-boundary).
-            "memory",
-            # MUST:17-18: v1.0.15 mode-gated pins (sdk-boundary).
-            "custom_agents_local_only",
-            "enable_experimental_mode",
-        }
+        from copilot import client as sdk_client_module  # type: ignore[import-untyped]
 
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
 
-        async with wrapper.session(model="gpt-4o", system_message="test"):
+        async with wrapper.session(
+            model="gpt-4o", system_message="test", reasoning_effort="high"
+        ):
             pass
 
         config = mock_client.last_config
-        unknown_keys = set(config.keys()) - KNOWN_SDK_KEYS
+        params = inspect.signature(sdk_client_module.CopilotClient.create_session).parameters
+        unknown_keys = set(config) - set(params)
         assert unknown_keys == set(), (
             f"Unknown keys in session config: {unknown_keys}. "
             f"These may be typos that the SDK silently ignores."
         )
+
+
+_SET = "set"
+
+# Why a ``create_session`` option the provider never sends is safe to leave at
+# the runtime default. Each reason names the control that makes it so.
+_WAIVERS: dict[str, str] = {
+    "label": "Identifier or label with no capability effect; the SDK generates a session id.",
+    "cwd": (
+        "Runtime default. The instruction and skill controls "
+        "(instructions.skip_custom_instructions, skills.enabled) are pinned off, and the "
+        "live canary (MinimalMode:MUST:19) checks that no working-directory file text "
+        "reaches a response."
+    ),
+    "home": (
+        "Reads from the runtime home, which is the isolated provider_home "
+        "(filesystem-layout:Wiring:MUST:1), never the host user's."
+    ),
+    "allowlist": (
+        "Adds or tunes a tool. tools.available_tools (deny-destroy:ToolSuppression:MUST:1) "
+        "hides every tool outside the Amplifier allowlist, built-in and MCP alike. Tool search "
+        "does not hide forwarded tools: a live request with 40 forwarded tools still returned "
+        "the call to a late one."
+    ),
+    "denied": (
+        "Every permission request and tool use is denied (permissions.on_request and the "
+        "pre-tool-use deny hook), so there is nothing for a mode or sandbox to govern."
+    ),
+    "no_prompt": (
+        "The tools that raise this interaction (ask_user, shell, plan mode) are hidden by "
+        "the allowlist, and the provider supplies no handler."
+    ),
+    "skills_off": "skills.enabled is pinned off, so there is nothing to select, filter or provide.",
+    "no_agents": (
+        "Agent tools are hidden by the allowlist, and agents.definitions is pinned empty and "
+        "local-only."
+    ),
+    "no_mcp": (
+        "No MCP server is configured (mcp.servers is pinned empty), so there is nothing to "
+        "authenticate, disable or render."
+    ),
+    "opt_in": (
+        "Opt-in or host-supplied input (handler, credential, policy, canvas, extension, "
+        "discovery root, BYOK route). The provider supplies none and the SDK sends nothing "
+        "for an omitted option; authentication is set on the client."
+    ),
+    "tuning": "Output tuning inside the model call; grants no file, tool or network access.",
+    "no_loop": (
+        "Tool execution is denied, so there is no runtime tool loop to bound; autopilot is "
+        "an opt-in policy."
+    ),
+    "budget": (
+        "Opt-in session credit budget. The provider creates one ephemeral session per call and "
+        "leaves the budget unset; Amplifier owns spend limits."
+    ),
+    "no_commit": (
+        "Only adds a Co-authored-by instruction for commits; no commit-capable tool is "
+        "exposed (allowlist)."
+    ),
+    "no_discovery": (
+        "Refreshes the instruction discovery cache; skip_custom_instructions is pinned, so "
+        "nothing is loaded."
+    ),
+    "no_session_end": (
+        "Only times local sessionEnd hooks; none can run (no handler, repository hooks pinned "
+        "off, host hooks confined to the isolated provider_home)."
+    ),
+    "no_files": (
+        "No file tool is exposed (allowlist); the provider grants no extra directories or "
+        "trust, and change tracking is opt-in."
+    ),
+}
+
+# group -> reason -> options. Group "" holds the top-level scalar options.
+# ``_SET`` means the provider sends the option itself (pinned or per request).
+_CREATE_SESSION_OPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "": {
+        _SET: ("model", "system_message", "enable_config_discovery"),
+        "label": ("session_id", "name", "client_name"),
+        "cwd": ("working_directory",),
+        "home": ("config_directory",),
+        "no_session_end": ("session_lifecycle_mode",),
+        "opt_in": (
+            "diagnostics",
+            "cloud",
+            "extension_paths",
+        ),
+    },
+    "extension_sources": {"opt_in": ("user", "project", "plugins", "session")},
+    "permissions": {_SET: ("on_request",), "denied": ("sandbox", "mode")},
+    "inference": {
+        _SET: ("reasoning_effort", "context_tier", "capabilities"),
+        "tuning": ("allow_multiple_tool_calls", "reasoning_summary", "enable_citations"),
+        "opt_in": ("providers", "models", "default_provider"),
+    },
+    "experiments": {_SET: ("enable_experimental_mode",), "opt_in": ("flags", "assignments")},
+    "tools": {
+        _SET: ("definitions", "available_tools"),
+        "allowlist": (
+            "search",
+            "image_generation",
+            "excluded_tools",
+            "manage_schedule_enabled",
+        ),
+        "denied": ("large_output",),
+    },
+    "interaction": {
+        _SET: ("commands",),
+        "no_prompt": (
+            "on_user_input_request",
+            "on_shell_authentication_request",
+            "ask_user_variant",
+            "on_elicitation_request",
+            "on_exit_plan_mode_request",
+        ),
+        "opt_in": ("on_auto_mode_switch_request", "auto_mode_recovery"),
+    },
+    "hooks": {
+        _SET: ("handlers", "enable_repository_hooks"),
+        "home": ("enable_host_hooks",),
+        "opt_in": ("directories",),
+    },
+    "filesystem": {
+        "no_files": ("additional_directories", "track_file_changes", "trust_working_directory")
+    },
+    "github": {
+        _SET: ("telemetry_enabled",),
+        "allowlist": ("mcp",),
+        "opt_in": ("capi", "token", "token_provider", "fetch_managed_settings", "interactive_user"),
+    },
+    "agents": {
+        _SET: ("definitions", "local_discovery_only"),
+        "no_agents": ("excluded_builtin_agents", "included_builtin_agents", "default", "selected"),
+        "opt_in": ("directories",),
+    },
+    "execution": {"no_loop": ("max_tool_turns", "autopilot"), "budget": ("limits",)},
+    "instructions": {
+        _SET: ("skip_custom_instructions", "on_demand_discovery"),
+        "no_discovery": ("refresh_custom_instructions",),
+        "opt_in": ("organization_text", "directories"),
+    },
+    "git": {_SET: ("enable_host_git_operations",), "no_commit": ("coauthor_enabled",)},
+    "events": {
+        _SET: ("streaming",),
+        "no_agents": ("include_sub_agent_streaming_events",),
+        "opt_in": ("on_event",),
+    },
+    "mcp": {
+        _SET: ("servers", "oauth_token_storage"),
+        "no_mcp": (
+            "auth_client_id_metadata_url",
+            "disabled_servers",
+            "on_auth_request",
+            "enable_apps",
+        ),
+    },
+    "state": {
+        _SET: (
+            "embedding_cache_storage",
+            "skip_embedding_retrieval",
+            "enable_cross_session_store",
+            "infinite_sessions",
+            "memory",
+        ),
+        "opt_in": ("create_session_fs_provider",),
+    },
+    "skills": {
+        _SET: ("enabled", "directories"),
+        "skills_off": ("included_builtin_skills", "provider", "disabled_skills"),
+    },
+    "plugins": {"opt_in": ("directories",)},
+    "canvases": {"opt_in": ("definitions", "request_renderer", "provider", "handler")},
+    "extensions": {"opt_in": ("enabled", "sdk_path", "identity")},
+    "policy": {
+        "opt_in": (
+            "excluded_managed_settings",
+            "enforce_managed_model_defaults",
+            "managed_settings",
+        )
+    },
+}
+
+
+class TestCreateSessionOptionClassification:
+    """Every SDK ``create_session`` option is set by the provider or waived with a reason."""
+
+    @staticmethod
+    def _sdk_options() -> dict[str, set[str]]:
+        """Top-level options mapped to their group keys (empty for scalar options)."""
+        import typing  # noqa: PLC0415
+
+        from copilot import CopilotClient  # type: ignore[import-untyped]  # noqa: PLC0415
+
+        hints = typing.get_type_hints(CopilotClient.create_session)
+        options: dict[str, set[str]] = {}
+        for name in inspect.signature(CopilotClient.create_session).parameters:
+            if name == "self":
+                continue
+            members = [a for a in typing.get_args(hints[name]) if a is not type(None)]
+            group = members[0] if members else hints[name]
+            options[name] = (
+                set(typing.get_type_hints(group))
+                if len(members) == 1 and typing.is_typeddict(group)
+                else set()
+            )
+        return options
+
+    def test_every_sdk_option_is_classified(self) -> None:
+        """Contract: sdk-boundary:Config:MUST:7 — a new SDK option fails here until classified."""
+        sdk = self._sdk_options()
+        groups = {g for g in _CREATE_SESSION_OPTIONS if g}
+        scalars = {name for opts in _CREATE_SESSION_OPTIONS[""].values() for name in opts}
+
+        assert set(sdk) == scalars | groups, (
+            f"Unclassified or stale create_session options: "
+            f"{set(sdk) ^ (scalars | groups)}. Set it, or waive it with a reason."
+        )
+        for group in groups:
+            classified = {n for opts in _CREATE_SESSION_OPTIONS[group].values() for n in opts}
+            assert sdk[group] == classified, (
+                f"{group}: unclassified or stale options {sdk[group] ^ classified}."
+            )
+        for group, reasons in _CREATE_SESSION_OPTIONS.items():
+            assert set(reasons) <= {_SET} | set(_WAIVERS), f"{group}: unknown waiver reason"
+
+    @pytest.mark.asyncio
+    async def test_provider_sets_exactly_the_classified_options(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Contract: sdk-boundary:Config:MUST:7 — the set column matches what is sent."""
+        from amplifier_module_provider_github_copilot.sdk_adapter import _imports
+
+        monkeypatch.setattr(_imports, "ModelCapabilitiesOverrideLimits", dict)
+        monkeypatch.setattr(_imports, "ModelCapabilitiesOverride", dict)
+        mock_client = ConfigCapturingMock()
+        wrapper = CopilotClientWrapper(sdk_client=mock_client)
+        tools = [{"name": "bash", "description": "Run", "parameters": {}}]
+
+        async with wrapper.session(
+            model="gpt-4o",
+            system_message="persona",
+            tools=tools,
+            max_tokens=256,
+            reasoning_effort="high",
+            context_tier="long_context",
+        ):
+            pass
+
+        scalars = {n for opts in _CREATE_SESSION_OPTIONS[""].values() for n in opts}
+        sent: set[tuple[str, str]] = set()
+        for top, value in mock_client.last_config.items():
+            if top in scalars:
+                sent.add(("", top))
+            else:
+                sent.update((top, key) for key in value)
+        expected = {
+            (group, key)
+            for group, reasons in _CREATE_SESSION_OPTIONS.items()
+            for key in reasons.get(_SET, ())
+        }
+        assert sent == expected, f"Sent vs classified as set differ: {sent ^ expected}"
 
 
 class TestRuntimeSDKTypeLeak:
@@ -802,7 +880,7 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config.get("infinite_sessions") == {"enabled": False}
+        assert config["state"]["infinite_sessions"] == {"enabled": False}
 
     @pytest.mark.asyncio
     async def test_config_discovery_disabled(self) -> None:
@@ -828,46 +906,46 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config.get("mcp_servers") == {}
+        assert config["mcp"]["servers"] == {}
 
     @pytest.mark.asyncio
     async def test_skill_directories_empty(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:4
 
-        skill_directories is set to empty list. Amplifier has its own skills system.
+        skills.directories is set to empty list. Amplifier has its own skills system.
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config.get("skill_directories") == []
+        assert config["skills"]["directories"] == []
 
     @pytest.mark.asyncio
     async def test_custom_agents_empty(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:5
 
-        custom_agents is set to empty list. Amplifier orchestrates agents.
+        agents.definitions is set to empty list. Amplifier orchestrates agents.
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config.get("custom_agents") == []
+        assert config["agents"]["definitions"] == []
 
     @pytest.mark.asyncio
     async def test_commands_empty(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:6
 
-        commands is set to empty list. Amplifier handles slash commands.
+        interaction.commands is set to empty list. Amplifier handles slash commands.
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config.get("commands") == []
+        assert config["interaction"]["commands"] == []
 
     @pytest.mark.asyncio
     async def test_enable_session_store_disabled(self) -> None:
@@ -881,7 +959,7 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_session_store"] is False
+        assert config["state"]["enable_cross_session_store"] is False
 
     @pytest.mark.asyncio
     async def test_enable_skills_disabled(self) -> None:
@@ -894,7 +972,7 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_skills"] is False
+        assert config["skills"]["enabled"] is False
 
     @pytest.mark.asyncio
     async def test_enable_file_hooks_disabled(self) -> None:
@@ -907,7 +985,7 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_file_hooks"] is False
+        assert config["hooks"]["enable_repository_hooks"] is False
 
     @pytest.mark.asyncio
     async def test_enable_host_git_operations_disabled(self) -> None:
@@ -920,7 +998,7 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_host_git_operations"] is False
+        assert config["git"]["enable_host_git_operations"] is False
 
     @pytest.mark.asyncio
     async def test_enable_on_demand_instruction_discovery_disabled(self) -> None:
@@ -933,29 +1011,43 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_on_demand_instruction_discovery"] is False
+        assert config["instructions"]["on_demand_discovery"] is False
 
     @pytest.mark.asyncio
-    async def test_embedding_retrieval_skipped(self) -> None:
-        """Contract: sdk-boundary:MinimalMode:MUST:12 (b10).
+    async def test_skip_custom_instructions_enabled(self) -> None:
+        """Contract: sdk-boundary:MinimalMode:MUST:20.
 
-        SDK embedding-based retrieval skipped — Amplifier owns context construction.
-        Pinned because mode="copilot-cli" does not invoke the empty-mode default
-        helper at b10 _mode.py:193-198 (which would otherwise default to True).
+        Runtime instruction-file loading is off. The SDK defaults this only in
+        mode="empty", so the pin is what keeps repository files out of the prompt.
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["skip_embedding_retrieval"] is True
+        assert config["instructions"]["skip_custom_instructions"] is True
+
+    @pytest.mark.asyncio
+    async def test_embedding_retrieval_skipped(self) -> None:
+        """Contract: sdk-boundary:MinimalMode:MUST:12 (b10).
+
+        SDK embedding-based retrieval skipped — Amplifier owns context construction.
+        Pinned because mode="coding-agent" does not apply the SDK's empty-mode
+        default (which would otherwise be True).
+        """
+        mock_client = ConfigCapturingMock()
+        wrapper = CopilotClientWrapper(sdk_client=mock_client)
+        async with wrapper.session(model="gpt-4o"):
+            pass
+        config = mock_client.last_config
+        assert config["state"]["skip_embedding_retrieval"] is True
 
     @pytest.mark.asyncio
     async def test_embedding_cache_storage_in_memory(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:13 (b10).
 
         Embedding cache kept in RAM — no on-disk residue across ephemeral session.
-        Pinned for the same mode="copilot-cli" reason as MUST:12. String field:
+        Pinned for the same mode="coding-agent" reason as MUST:12. String field:
         equality (==), not identity (is) — short-string interning is a CPython
         implementation detail, not a contract.
         """
@@ -964,40 +1056,34 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["embedding_cache_storage"] == "in-memory"
+        assert config["state"]["embedding_cache_storage"] == "in-memory"
 
     @pytest.mark.asyncio
     async def test_mcp_oauth_token_storage_in_memory(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:15 (b10).
 
         MCP OAuth token storage kept in RAM — no on-disk token residue across
-        the ephemeral session boundary. Pinned for the same mode="copilot-cli"
-        reason as the other mode-gated capabilities: the SDK helper
-        ``_mcp_oauth_token_storage_default`` (b10 ``_mode.py:251-258``) returns
-        ``None`` for ``mode="copilot-cli"``, so the wire-emit at b10
-        ``client.py:1863-1865`` is omitted and the bundled-CLI runtime default
-        applies unless we pin. The emit is INDEPENDENT of ``mcp_servers``
-        (separate ``if`` block at ``client.py:1860-1861``). String field:
-        equality (==), not identity (is).
+        the ephemeral session boundary. Pinned for the same mode="coding-agent"
+        reason as the other mode-gated capabilities: the SDK applies its
+        in-memory default only in ``empty`` mode, so without this pin the
+        runtime default applies. The pin is independent of ``mcp.servers``.
+        String field: equality (==), not identity (is).
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["mcp_oauth_token_storage"] == "in-memory"
+        assert config["mcp"]["oauth_token_storage"] == "in-memory"
 
     @pytest.mark.asyncio
     async def test_memory_disabled(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:16 (v1.0.2).
 
         SDK memory feature pinned OFF — Amplifier owns context and persistence,
-        and sessions are ephemeral per ``complete()`` call. ``memory`` is a new
-        v1.0.2 mode-gated ``create_session`` kwarg whose empty-mode default
-        helper ``_memory_default`` (v1.0.2 ``_mode.py:264-276``) returns
-        ``{"enabled": False}`` ONLY when ``mode == "empty"``. Our adapter ships
-        ``mode="copilot-cli"``, where the helper returns ``None`` and the
-        bundled-CLI default would otherwise apply — so this explicit pin IS the
+        and sessions are ephemeral per ``complete()`` call. The SDK defaults
+        ``state.memory`` to ``{"enabled": False}`` ONLY when ``mode == "empty"``.
+        Our adapter ships ``mode="coding-agent"``, so this explicit pin IS the
         wire shape. Value-level assertion (==): the emitted payload must mirror
         the SDK empty-mode default dict exactly, not merely be present.
         """
@@ -1006,35 +1092,32 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["memory"] == {"enabled": False}
+        assert config["state"]["memory"] == {"enabled": False}
 
     @pytest.mark.asyncio
     async def test_custom_agents_local_only_enabled(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:17 (v1.0.15).
 
         Custom-agent loading pinned to local definitions only; Amplifier
-        orchestrates agents (complements MUST:5 ``custom_agents=[]``).
-        ``custom_agents_local_only`` gained the mode-gated empty-mode default
-        helper ``_custom_agents_local_only_default`` in v1.0.15, which returns
-        ``True`` ONLY when ``mode == "empty"``. Our adapter ships
-        ``mode="copilot-cli"``, where the helper returns ``None``, so this
-        explicit pin IS the wire shape. Identity assertion (``is True``).
+        orchestrates agents (complements MUST:5 ``agents.definitions=[]``).
+        The SDK defaults ``agents.local_discovery_only`` to ``True`` ONLY when
+        ``mode == "empty"``, so this explicit pin IS the wire shape. Identity
+        assertion (``is True``).
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["custom_agents_local_only"] is True
+        assert config["agents"]["local_discovery_only"] is True
 
     @pytest.mark.asyncio
     async def test_enable_experimental_mode_disabled(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:18 (v1.0.15).
 
-        SDK experimental features pinned OFF. ``enable_experimental_mode`` is a
-        v1.0.15 mode-gated ``create_session`` kwarg whose empty-mode default
-        helper ``_enable_experimental_mode_default`` returns ``False`` ONLY when
-        ``mode == "empty"``; under ``mode="copilot-cli"`` the runtime decides
+        SDK experimental features pinned OFF. The SDK defaults
+        ``experiments.enable_experimental_mode`` to ``False`` ONLY when
+        ``mode == "empty"``; under ``mode="coding-agent"`` the runtime decides
         when omitted, so this explicit pin IS the wire shape. Identity
         assertion (``is False``).
         """
@@ -1043,27 +1126,27 @@ class TestMinimalModeConfig:
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_experimental_mode"] is False
+        assert config["experiments"]["enable_experimental_mode"] is False
 
     @pytest.mark.asyncio
     async def test_enable_session_telemetry_disabled(self) -> None:
         """Contract: sdk-boundary:MinimalMode:MUST:14 (b10).
 
         SDK-internal session telemetry off — Amplifier owns observability.
-        b10 client.py:1651-1656 documents telemetry as ON-by-default for
-        GitHub-authenticated sessions (our COPILOT_AGENT_TOKEN path); without
-        this pin, leaving the kwarg None lets the bundled CLI emit telemetry.
+        Telemetry is on by default for GitHub-authenticated sessions (our
+        token path); without this pin, leaving the option unset lets the
+        runtime emit telemetry.
         """
         mock_client = ConfigCapturingMock()
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
         config = mock_client.last_config
-        assert config["enable_session_telemetry"] is False
+        assert config["github"]["telemetry_enabled"] is False
 
     @pytest.mark.asyncio
     async def test_minimal_mode_pin_set_complete(self) -> None:
-        """Contract: sdk-boundary:MinimalMode:MUST:1-18 superset closure.
+        """Contract: sdk-boundary:MinimalMode:MUST:1-20 superset closure.
 
         Every MUST clause MUST be represented in the emitted session config —
         guards against accidental field removal or rename silently dropping a pin.
@@ -1072,33 +1155,34 @@ class TestMinimalModeConfig:
         wrapper = CopilotClientWrapper(sdk_client=mock_client)
         async with wrapper.session(model="gpt-4o"):
             pass
-        config_keys = set(mock_client.last_config.keys())
-        required = {
-            "infinite_sessions",
-            "enable_config_discovery",
-            "mcp_servers",
-            "skill_directories",
-            "custom_agents",
-            "commands",
-            "enable_session_store",
-            "enable_skills",
-            "enable_file_hooks",
-            "enable_host_git_operations",
-            "enable_on_demand_instruction_discovery",
-            "skip_embedding_retrieval",
-            "embedding_cache_storage",
-            "enable_session_telemetry",
-            "mcp_oauth_token_storage",
-            # MUST:16 — v1.0.2 mode-gated 'memory' pin (sdk-boundary).
-            "memory",
-            # MUST:17-18: v1.0.15 mode-gated pins (sdk-boundary).
-            "custom_agents_local_only",
-            "enable_experimental_mode",
+        config = mock_client.last_config
+        required: dict[str, set[str]] = {
+            "mcp": {"servers", "oauth_token_storage"},
+            "skills": {"directories", "enabled"},
+            "agents": {"definitions", "local_discovery_only"},
+            "interaction": {"commands"},
+            "state": {
+                "infinite_sessions",
+                "enable_cross_session_store",
+                "skip_embedding_retrieval",
+                "embedding_cache_storage",
+                "memory",
+            },
+            "hooks": {"enable_repository_hooks"},
+            "git": {"enable_host_git_operations"},
+            "instructions": {"on_demand_discovery", "skip_custom_instructions"},
+            "github": {"telemetry_enabled"},
+            "experiments": {"enable_experimental_mode"},
         }
-        missing = required - config_keys
+        assert "enable_config_discovery" in config
+        missing = {
+            f"{group}.{key}"
+            for group, keys in required.items()
+            for key in keys - set(config.get(group, {}))
+        }
         assert missing == set(), (
             f"MinimalMode pins missing from session config: {missing}. "
-            f"Every MUST:1-18 clause must round-trip through the emit dict."
+            f"Every MUST:1-20 clause must round-trip through the emit dict."
         )
 
     @pytest.mark.asyncio
@@ -1107,60 +1191,63 @@ class TestMinimalModeConfig:
 
         The static superset test above hardcodes the pin list, so it can never
         catch a NEW mode-gated capability that a future SDK introduces. This
-        test instead enumerates the SDK at runtime: every ``_<kwarg>_default``
-        helper in ``copilot._mode`` whose first parameter is ``mode`` and whose
-        stripped name is a real ``create_session`` parameter is a mode-gated
-        capability default. Under ``mode="copilot-cli"`` each returns ``None``
-        (deferring to the bundled-CLI default), so the provider MUST pin it to
-        own the wire shape — OR record an explicit, reasoned deferral.
-
-        This test is COUPLED to the pinned SDK by design: a future SDK bump that
-        adds a 10th mode-gated helper invalidates it on purpose, forcing a
-        conscious pin-or-defer decision rather than a silent default leak.
+        test instead enumerates the SDK at runtime: every ``_<option>_default``
+        helper in ``copilot._mode`` that takes ``(mode, supplied)`` is a
+        mode-gated capability default. Under ``mode="coding-agent"`` each
+        returns ``None`` (deferring to the runtime default), so the provider
+        MUST pin it to own the wire shape. ``grouped_path`` maps each helper to
+        its grouped ``create_session`` location; an unmapped helper fails here
+        and forces a conscious pin-or-defer decision.
         """
         import importlib  # noqa: PLC0415
 
-        from copilot.client import CopilotClient  # noqa: PLC0415
-
-        # Private SDK module — introspected at runtime; intentionally not part
-        # of the typing stub surface, so load it dynamically.
+        # Private SDK module — introspected at runtime; intentionally not
+        # imported statically, so load it dynamically.
         _mode = importlib.import_module("copilot._mode")
 
-        create_session_params = set(
-            inspect.signature(CopilotClient.create_session).parameters
-        )
-
-        # Explicit, reasoned deferrals. Empty after MUST:15 lands — every
-        # mode-gated capability the provider can reach is pinned. Each entry,
-        # if added, MUST cite why the default is acceptable unpinned.
-        deferred: dict[str, str] = {}
+        grouped_path: dict[str, tuple[str, str]] = {
+            "enable_session_telemetry": ("github", "telemetry_enabled"),
+            "skip_embedding_retrieval": ("state", "skip_embedding_retrieval"),
+            "memory": ("state", "memory"),
+            "enable_on_demand_instruction_discovery": ("instructions", "on_demand_discovery"),
+            "enable_file_hooks": ("hooks", "enable_repository_hooks"),
+            "enable_host_git_operations": ("git", "enable_host_git_operations"),
+            "enable_session_store": ("state", "enable_cross_session_store"),
+            "enable_skills": ("skills", "enabled"),
+            "custom_agents_local_only": ("agents", "local_discovery_only"),
+            "enable_experimental_mode": ("experiments", "enable_experimental_mode"),
+            "mcp_oauth_token_storage": ("mcp", "oauth_token_storage"),
+            "embedding_cache_storage": ("state", "embedding_cache_storage"),
+        }
 
         discovered: dict[str, object] = {}
         for name, fn in inspect.getmembers(_mode, inspect.isfunction):
             if not name.endswith("_default"):
                 continue
-            params = list(inspect.signature(fn).parameters)
-            if not params or params[0] != "mode":
+            # Excludes the generic ``_empty_mode_bool_default`` wrapper.
+            if list(inspect.signature(fn).parameters) != ["mode", "supplied"]:
                 continue
             kwarg = name[1 : -len("_default")]
-            # Excludes the generic ``_empty_mode_bool_default`` wrapper, whose
-            # stripped name is not a create_session parameter.
-            if kwarg not in create_session_params:
-                continue
             # A real mode-gated default: concrete value under empty mode,
-            # ``None`` under copilot-cli (defers to the bundled CLI).
+            # ``None`` under coding-agent (defers to the runtime).
             assert fn("empty", None) is not None, (
                 f"{name} is not a mode-gated default (empty mode returned None)"
             )
-            assert fn("copilot-cli", None) is None, (
-                f"{name} does not defer under copilot-cli; introspection "
+            assert fn("coding-agent", None) is None, (
+                f"{name} does not defer under coding-agent; introspection "
                 f"assumption broken — re-derive the pin set."
             )
             discovered[kwarg] = fn("empty", None)
 
-        assert set(deferred) <= set(discovered), (
-            f"Stale deferral allowlist entries no longer in the SDK: "
-            f"{set(deferred) - set(discovered)}"
+        unmapped = set(discovered) - set(grouped_path)
+        assert not unmapped, (
+            f"SDK mode-gated capabilities with no known grouped path: {sorted(unmapped)}. "
+            f"Pin each in config/_sdk_protection.py + sdk_adapter/client.py and add it "
+            f"to grouped_path."
+        )
+        assert set(grouped_path) <= set(discovered), (
+            f"Stale grouped_path entries no longer in the SDK: "
+            f"{set(grouped_path) - set(discovered)}"
         )
 
         mock_client = ConfigCapturingMock()
@@ -1169,25 +1256,14 @@ class TestMinimalModeConfig:
             pass
         config = mock_client.last_config
 
-        unpinned: list[str] = []
         for kwarg, empty_default in discovered.items():
-            if kwarg in deferred:
-                continue
-            if kwarg not in config:
-                unpinned.append(kwarg)
-                continue
+            group, key = grouped_path[kwarg]
             # MinimalMode mirrors the SDK's own empty-mode default for every
             # capability — value-level assertion, not mere key presence.
-            assert config[kwarg] == empty_default, (
-                f"{kwarg} pinned to {config[kwarg]!r} but SDK empty-mode "
+            assert config[group][key] == empty_default, (
+                f"{group}.{key} pinned to {config[group][key]!r} but SDK empty-mode "
                 f"default is {empty_default!r}; MinimalMode must mirror it."
             )
-        assert not unpinned, (
-            f"SDK mode-gated capabilities reach the provider unpinned (and not "
-            f"in the deferral allowlist): {sorted(unpinned)}. Pin each in "
-            f"config/_sdk_protection.py + sdk_adapter/client.py, or add an "
-            f"explicit reasoned entry to `deferred`."
-        )
 
     @pytest.mark.asyncio
     async def test_minimal_mode_mutation_does_not_leak_between_sessions(self) -> None:
@@ -1205,16 +1281,16 @@ class TestMinimalModeConfig:
             async def create_session(self, **kwargs: Any) -> object:
                 self.calls.append(
                     {
-                        "mcp_servers": dict(kwargs["mcp_servers"]),
-                        "skill_directories": list(kwargs["skill_directories"]),
-                        "custom_agents": list(kwargs["custom_agents"]),
-                        "commands": list(kwargs["commands"]),
+                        "mcp_servers": dict(kwargs["mcp"]["servers"]),
+                        "skill_directories": list(kwargs["skills"]["directories"]),
+                        "custom_agents": list(kwargs["agents"]["definitions"]),
+                        "commands": list(kwargs["interaction"]["commands"]),
                     }
                 )
-                kwargs["mcp_servers"] = {"mutated": True}
-                kwargs["skill_directories"].append("/tmp/mutated-skill")
-                kwargs["custom_agents"].append("mutated-agent")
-                kwargs["commands"].append("/mutated")
+                kwargs["mcp"]["servers"]["mutated"] = True
+                kwargs["skills"]["directories"].append("/tmp/mutated-skill")
+                kwargs["agents"]["definitions"].append("mutated-agent")
+                kwargs["interaction"]["commands"].append("/mutated")
 
                 class SessionStub:
                     session_id = "mutating-session"

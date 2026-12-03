@@ -92,7 +92,7 @@ class TestDenyHookOnRealSDKPath:
 
         # Assert: deny hook was passed via session config 'hooks' key
         assert "hooks" in captured_config, "session config must include 'hooks' key"
-        hooks = captured_config["hooks"]
+        hooks = captured_config["hooks"]["handlers"]
         assert "on_pre_tool_use" in hooks, "hooks must include 'on_pre_tool_use'"
 
         # Verify the hook denies all tools

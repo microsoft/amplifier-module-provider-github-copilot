@@ -12,7 +12,7 @@ Contract: contracts/provider-protocol.md
 
 from __future__ import annotations
 
-# Eager dependency check: ensure github-copilot-sdk is installed.
+# Eager dependency check: ensure microsoft-copilot-sdk is installed.
 # All SDK imports in this module are lazy (inside function bodies) so the module
 # would otherwise import successfully without the SDK. That tricks Amplifier's
 # provider discovery into thinking the module is fully functional, which prevents
@@ -44,26 +44,17 @@ _SKIP_SDK_CHECK = _os.environ.get("SKIP_SDK_CHECK") and is_pytest_running()
 
 
 def _check_sdk_version(version_str: str) -> None:
-    """Raise ImportError if the SDK version does not satisfy the support floor (>=1.0.0).
+    """Raise ImportError if the SDK version does not satisfy the support floor (>=2.0.0).
 
-    The floor is a SUPPORT-POLICY floor set at the GA line (``>=1.0.0``): pre-GA
-    beta SDKs (``1.0.0bN``, ``1.0.0rcN``) are no longer supported and are
-    rejected here at import time so the user gets an actionable reinstall
-    message instead of a deferred failure.
+    The floor is the first ``microsoft-copilot-sdk`` release. The adapter calls
+    ``CopilotClient(mode="coding-agent", runtime=..., ...)`` and passes the
+    grouped ``create_session`` options (``tools``, ``state``, ``mcp``, ...),
+    which exist from 2.0.0. Older installs are rejected here at import time so
+    the user gets an actionable reinstall message instead of a deferred
+    ``TypeError``.
 
-    History (why the floor is a policy choice, not a symbol requirement): the
-    symbols the adapter actually calls —
-    ``CopilotClient(base_directory=..., mode="copilot-cli", ...)`` plus the
-    9 MinimalMode ``create_session`` kwargs (``enable_session_store``,
-    ``enable_skills``, ``enable_file_hooks``, ``enable_host_git_operations``,
-    ``enable_on_demand_instruction_discovery``, ``skip_embedding_retrieval``,
-    ``embedding_cache_storage``, ``enable_session_telemetry``,
-    ``mcp_oauth_token_storage``) — first existed at the ``1.0.0b10`` beta, so
-    the technical symbol-availability minimum sits *below* this floor. The floor
-    is deliberately set higher, at GA, to drop beta-SDK support entirely.
-
-    The exact pyproject pin (``==1.0.15``) is enforced separately by
-    ``tests/_sdk_version_gate.py``; this guard only enforces the GA floor.
+    The exact pyproject pin (``==2.0.6``) is enforced separately by
+    ``tests/_sdk_version_gate.py``; this guard only enforces the floor.
 
     Extracted for testability — module-level code that runs under
     SKIP_SDK_CHECK cannot be reached by unit tests; this function can be
@@ -73,20 +64,20 @@ def _check_sdk_version(version_str: str) -> None:
     """
     if _parse_sdk_version(version_str) < _SDK_FLOOR:
         raise ImportError(
-            f"github-copilot-sdk=={version_str} is below the minimum supported "
-            "version (>=1.0.0 required; pre-GA beta SDKs are no longer supported). "
-            "Pinned target: ==1.0.15 (pyproject.toml). "
-            "Reinstall with: pip install 'github-copilot-sdk==1.0.15' "
+            f"microsoft-copilot-sdk=={version_str} is below the minimum supported "
+            "version (>=2.0.0 required). "
+            "Pinned target: ==2.0.6 (pyproject.toml). "
+            "Reinstall with: pip install 'microsoft-copilot-sdk==2.0.6' "
             f"or: amplifier provider install --force {PROVIDER_ID}"
         )
 
 
-_SDK_FLOOR: _Version = _Version("1.0.0")
+_SDK_FLOOR: _Version = _Version("2.0.0")
 _SDK_UNPARSEABLE: _Version = _Version("0.0.0a0")
 
 
 def _parse_sdk_version(version_str: str) -> _Version:
-    """Parse a github-copilot-sdk PyPI release identifier (PEP 440).
+    """Parse a microsoft-copilot-sdk PyPI release identifier (PEP 440).
 
     Uses ``packaging.version.Version`` for full PEP 440 coverage (pre/post/
     local/dev releases all ordered correctly). Unparseable input maps to a
@@ -100,12 +91,12 @@ def _parse_sdk_version(version_str: str) -> _Version:
 
 if not _SKIP_SDK_CHECK:  # pragma: no cover
     try:
-        _sdk_version = _pkg_version("github-copilot-sdk")
+        _sdk_version = _pkg_version("microsoft-copilot-sdk")
     except _PkgNotFoundError as _e:
         # SDK required; tests only run with SDK installed
         raise ImportError(
-            "Required dependency 'github-copilot-sdk' is not installed. "
-            "Install with:  pip install 'github-copilot-sdk==1.0.15'"
+            "Required dependency 'microsoft-copilot-sdk' is not installed. "
+            "Install with:  pip install 'microsoft-copilot-sdk==2.0.6'"
         ) from _e
     # Contract: sdk-boundary:Membrane:MUST:5 — fail at import time on wrong version.
     _check_sdk_version(_sdk_version)
@@ -398,7 +389,7 @@ def _apply_config_github_token(config: dict[str, Any]) -> None:
     which resolves the SDK auth token exclusively from AUTH_ENV_VARS
     (COPILOT_AGENT_TOKEN, COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN) via
     os.environ. The apparent "it must flow somehow" signal at
-    sdk_adapter/client.py:438 (`client_kwargs["github_token"] = token`) is a
+    sdk_adapter/client.py (`client_kwargs["github"] = {"token": token}`) is a
     dead end for the config key specifically: `token` there originates
     solely from _resolve_token()'s environment scan, with zero reference to
     the `config` dict passed to mount(). CopilotClientWrapper is also a

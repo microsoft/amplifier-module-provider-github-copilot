@@ -1,10 +1,11 @@
 # Contract: Deny + Destroy Pattern
 
 ## Version
-- **Current:** 1.3 (NoTools-Clarified)
+- **Current:** 1.4 (SDK 2.0 grouped options)
 - **Module Reference:** amplifier_module_provider_github_copilot/sdk_adapter/client.py
 - **Status:** Non-Negotiable Constraint
 - **History:**
+  - **1.4** — SDK `microsoft-copilot-sdk` 2.0: `create_session` options are grouped. `available_tools` is now `tools.available_tools` and `on_permission_request` is now `permissions.on_request`; names below use the grouped paths. Behavior is unchanged.
   - **1.3** — Clarified ToolSuppression: `available_tools=[]` required when NO tools provided, allowlist when tools provided
   - **1.2** — Fixed ToolSuppression for WITH-tools case: documented `overrides_built_in_tool=True` approach
   - **1.1** — Fixed path from `modules/provider-core/session_factory.py` to actual location
@@ -48,19 +49,19 @@ These tools crash or cause infinite loops when called because they are handled b
 Node.js runtime code that expects a different calling convention.
 
 **When Amplifier tools are provided:**
-- **MUST:** Set `available_tools` to the list of Amplifier tool names (allowlist strategy)
+- **MUST:** Set `tools.available_tools` to the list of Amplifier tool names (allowlist strategy)
 - **MUST:** Set `overrides_built_in_tool=True` on all user tools (excludes SDK built-ins with same name)
-- **MUST NOT:** Set `available_tools=[]` (empty list disables ALL tools including Amplifier's)
-- **MUST NOT:** Omit `available_tools` (allows SDK built-ins like `list_agents` to appear)
+- **MUST NOT:** Set `tools.available_tools=[]` (empty list disables ALL tools including Amplifier's)
+- **MUST NOT:** Omit `tools.available_tools` (allows SDK built-ins like `list_agents` to appear)
 
 **When NO Amplifier tools are provided:**
-- **MUST:** Set `available_tools=[]` (explicitly empty to block SDK built-ins)
-- **MUST NOT:** Omit `available_tools` (allows SDK built-ins to appear)
+- **MUST:** Set `tools.available_tools=[]` (explicitly empty to block SDK built-ins)
+- **MUST NOT:** Omit `tools.available_tools` (allows SDK built-ins to appear)
 
 This is FOUR lines of defense in the Deny+Destroy pattern:
-1. **on_permission_request** → deny all permission requests (first barrier)
+1. **permissions.on_request** → deny all permission requests (first barrier)
 2. **preToolUse hook** → deny all tool execution (second barrier)
-3. **available_tools allowlist** → only Amplifier tools visible to model (third barrier)
+3. **tools.available_tools allowlist** → only Amplifier tools visible to model (third barrier)
 4. **overrides_built_in_tool=True** → user tools override conflicting SDK built-ins (naming conflict prevention)
 
 ---
@@ -124,22 +125,22 @@ From GOLDEN_VISION_V2.md:
 
 | Anchor | Clause |
 |--------|--------|
-| `deny-destroy:ToolSuppression:MUST:1` | available_tools set to Amplifier tool names (allowlist) when tools provided |
+| `deny-destroy:ToolSuppression:MUST:1` | tools.available_tools set to Amplifier tool names (allowlist) when tools provided |
 | `deny-destroy:ToolSuppression:MUST:2` | overrides_built_in_tool=True (see sdk-boundary:ToolForwarding:MUST:2) |
-| `deny-destroy:ToolSuppression:MUST:3` | available_tools=[] when NO Amplifier tools provided (blocks SDK built-ins) |
+| `deny-destroy:ToolSuppression:MUST:3` | tools.available_tools=[] when NO Amplifier tools provided (blocks SDK built-ins) |
 
 ### Allowlist
 
 | Anchor | Clause |
 |--------|--------|
-| `deny-destroy:Allowlist:MUST:1` | available_tools = list of Amplifier tool names |
+| `deny-destroy:Allowlist:MUST:1` | tools.available_tools = list of Amplifier tool names |
 | `deny-destroy:Allowlist:MUST:2` | SDK built-ins (list_agents, bash, edit) not in allowlist |
 
 ### PermissionRequest
 
 | Anchor | Clause |
 |--------|--------|
-| `deny-destroy:PermissionRequest:MUST:1` | Install on_permission_request handler on client initialization |
+| `deny-destroy:PermissionRequest:MUST:1` | Install permissions.on_request handler on session creation |
 | `deny-destroy:PermissionRequest:MUST:2` | Handler returns kind="reject" for ALL requests |
 
 ### SessionLifecycle

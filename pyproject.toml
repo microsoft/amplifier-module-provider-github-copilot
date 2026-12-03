@@ -22,7 +22,8 @@ classifiers = [
 ]
 
 dependencies = [
-    # GitHub Copilot SDK
+    # GitHub Copilot SDK (published as `github-copilot-sdk` through 1.0.35 and as
+    # `microsoft-copilot-sdk` from 2.0.0)
     # - v1.0.0b7: SubprocessConfig removed; CopilotClient takes direct kwargs
     # - v1.0.0b9: on_list_models + mode kwargs (additive)
     # - v1.0.0b10: 8 new create_session kwargs + telemetry consolidation
@@ -62,7 +63,29 @@ dependencies = [
     #   `enable_experimental_mode`) are pinned (MinimalMode:MUST:17-18).
     #   `ReasoningEffort` Literal gains "max". Adds 40 new SessionEventType
     #   members (all DROP; see config/data/events.yaml).
-    "github-copilot-sdk==1.0.15",
+    # - v1.0.35 (stable; bundled CLI 1.0.112): the SDK `copilot.tools.Tool`
+    #   dataclass gains `namespace` and `idempotent`, which
+    #   `copilot/session.py` reads by attribute for every tool definition.
+    #   Duck-typed `SDKToolWrapper` MUST mirror them (see sdk_adapter/types.py)
+    #   or every tool-forwarding turn raises AttributeError. `send()` gains
+    #   keyword-only `client_turn_id` (unused). `ReasoningEffort` becomes a
+    #   plain `str` alias. Adds 17 new SessionEventType members (all DROP; see
+    #   config/data/events.yaml).
+    # - v2.0.6 (stable; dist renamed to `microsoft-copilot-sdk`, import root
+    #   still `copilot`; the runtime is downloaded on first client start instead
+    #   of being bundled; protocol 4): `CopilotClient` takes
+    #   a required `mode` (`copilot-cli` is now `coding-agent`), a `runtime=`
+    #   connection (the default is in-process, so the provider requests a
+    #   spawned stdio runtime explicitly) and grouped option dicts
+    #   (`observability`, `github`). `create_session` groups its options
+    #   (`tools`, `events`, `permissions`, `hooks`, `state`, `mcp`, `skills`,
+    #   `agents`, `inference`, ...). `ModelLimitsOverride` becomes
+    #   `copilot.rpc.ModelCapabilitiesOverrideLimits`, and generated protocol
+    #   types move from `copilot.generated` to `copilot.rpc`. `Tool` gains
+    #   `exposure` and `only_overrides_built_in_tool`, read by
+    #   `copilot/session.py`; `SDKToolWrapper` mirrors them. Model billing
+    #   `context_max` becomes `max_prompt_tokens`.
+    "microsoft-copilot-sdk==2.0.6",
     # PyYAML for config loading
     "pyyaml>=6.0",
     # PEP 440 version parser used by the import-time SDK floor check

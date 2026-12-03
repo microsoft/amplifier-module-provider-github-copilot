@@ -440,9 +440,6 @@ class TestResolveReasoningEffortGate:
         assert "brand-new-model" in msg
         assert "provider fallback allowlist" in msg
         # Must enumerate accepted values so the caller can self-correct.
-        # "max" is a v1.0.15 SDK literal member; "none" is included because the
-        # fallback allowlist extends the v1.0.15 SDK literal with it (advertised
-        # by the live list_models endpoint; absent from the v1.0.15 SDK literal).
         for v in ("none", "low", "medium", "high", "xhigh", "max"):
             assert f"'{v}'" in msg
 
@@ -638,9 +635,9 @@ class TestResolveProviderDefaultEffort:
 
 
 class TestReasoningEffortNoneLevel:
-    """The "none" effort level (advertised by some live models, absent from the
-    v1.0.15 SDK ``ReasoningEffort`` Literal) passes the universal shape gate and
-    is then governed by the per-model allowlist, exactly like "max".
+    """The "none" effort level (advertised by some live models) passes the
+    universal shape gate and is then governed by the per-model allowlist,
+    exactly like "max".
 
     Contract: provider-protocol:complete:MUST:11
     """
@@ -746,7 +743,7 @@ class TestSessionForwardsReasoningEffort:
 
         # Forwarding assertion
         kwargs = sdk_client.create_session.call_args.kwargs
-        assert kwargs.get("reasoning_effort") == effort_value, (
+        assert kwargs["inference"].get("reasoning_effort") == effort_value, (
             f"Expected reasoning_effort={effort_value!r} on create_session, got kwargs={kwargs!r}"
         )
 
@@ -784,8 +781,8 @@ class TestSessionForwardsReasoningEffort:
             pass
 
         kwargs = sdk_client.create_session.call_args.kwargs
-        assert "reasoning_effort" not in kwargs, (
-            f"Expected reasoning_effort kwarg absent, got: {kwargs.get('reasoning_effort')!r}"
+        assert "inference" not in kwargs, (
+            f"Expected no inference options, got: {kwargs.get('inference')!r}"
         )
         # Disconnect lifecycle still exercised on the None path.
         assert fake_sdk_session.disconnect.await_count == 1, (
@@ -1172,22 +1169,21 @@ class TestProviderDropsUnsupportedCallerEffort:
 class TestLayer2SDKRejectMatchesErrorTranslation:
     """When Layer-1 is bypassed (cache miss with value in fallback allowlist,
     or stale cache for a model whose capability flipped server-side), the live
-    SDK rejects ``reasoning_effort``. Under SDK v1.0.15 ``create_session``
-    accepts the value and the first turn fails with a ``session.error`` whose
-    message is ``"Reasoning effort '<value>' is not supported for model
-    '<model>'."``; ``CopilotSession.send_and_wait`` surfaces it as
-    ``Exception("Session error: ...")``, the same shape the provider's
-    ``EventRouter`` builds from ``session.error``. The provider's
-    ``error_translation`` (``errors.yaml:P4``) must map this to
+    SDK rejects ``reasoning_effort``. Under SDK v1.0.35 ``create_session``
+    raises a ``JsonRpcError`` ("Model '<model>' does not support reasoning
+    effort configuration"); under v1.0.15 it accepted the value and the first
+    turn failed with a ``session.error`` ("Reasoning effort '<value>' is not
+    supported for model '<model>'."), which ``CopilotSession.send_and_wait``
+    surfaces as ``Exception("Session error: ...")``. The provider's
+    ``error_translation`` (``errors.yaml:P4``) must map either shape to
     ``ConfigurationError``.
 
-    Drift detection: if the SDK changes the error wording or moves the
-    rejection back to ``create_session``, this test fails and forces a
-    synchronized update of the substring rule in ``errors.yaml``.
+    Drift detection: if the SDK changes the error wording, this test fails and
+    forces a synchronized update of the substring rules in ``errors.yaml``.
 
-    Mutation check: remove ``"is not supported for model"`` from the P4
-    ``string_patterns`` and this test goes red: the error falls through to the
-    default mapping (``ProviderUnavailableError``) instead of
+    Mutation check: remove ``"does not support"`` and ``"is not supported for
+    model"`` from the P4 ``string_patterns`` and this test goes red: the error
+    falls through to the default mapping (``ProviderUnavailableError``) instead of
     ``ConfigurationError``.
 
     Contract: provider-protocol:complete:MUST:11 (Layer-2 backstop);
@@ -1228,48 +1224,54 @@ class TestLayer2SDKRejectMatchesErrorTranslation:
         )
 
         client = copilot.CopilotClient(
-            base_directory=str(Path.cwd() / "logs" / ".pytest-reasoning-effort-home"),
-            github_token=token,
-            log_level="info",
-            env=dict(os.environ),
-            mode="copilot-cli",
+            mode="coding-agent",
+            runtime=copilot.RuntimeConnection.for_spawned_stdio(
+                env=dict(os.environ),
+                base_directory=str(Path.cwd() / "logs" / ".pytest-reasoning-effort-home"),
+            ),
+            github={"token": token},
+            observability={"log_level": "info"},
         )
         await client.start()
         captured_exc: Exception | None = None
         try:
             # Provoke Layer-2: pass reasoning_effort to a model the backend
             # rejects. claude-haiku-4.5 advertises supports_reasoning_effort=False.
-            # A create-time rejection here means the SDK moved the check back
-            # to session.create; let it propagate so the drift is visible.
-            session = await client.create_session(
-                model="claude-haiku-4.5",
-                streaming=True,
-                available_tools=[],
-                on_permission_request=deny_permission_request,
-                hooks=_make_deny_hook_config(),
-                reasoning_effort="high",
-            )
+            # The CLI rejects at session.create or at send time; either
+            # surfaces as the same translated error.
             try:
-                await session.send_and_wait("Reply with one short word.", timeout=60.0)
-                pytest.fail(
-                    "Live SDK completed a turn with reasoning_effort='high' on "
-                    "claude-haiku-4.5; the backend behavior changed and the "
-                    "Layer-2 backstop rule may be stale. Re-probe and update "
-                    "errors.yaml:P4."
+                session = await client.create_session(
+                    model="claude-haiku-4.5",
+                    events={"streaming": True},
+                    tools={"available_tools": []},
+                    permissions={"on_request": deny_permission_request},
+                    hooks={"handlers": _make_deny_hook_config()},
+                    inference={"reasoning_effort": "high"},
                 )
             except Exception as e:
                 captured_exc = e
-            finally:
-                await session.disconnect()
+            else:
+                try:
+                    await session.send_and_wait("Reply with one short word.", timeout=60.0)
+                    pytest.fail(
+                        "Live SDK completed a turn with reasoning_effort='high' on "
+                        "claude-haiku-4.5; the backend behavior changed and the "
+                        "Layer-2 backstop rule may be stale. Re-probe and update "
+                        "errors.yaml:P4."
+                    )
+                except Exception as e:
+                    captured_exc = e
+                finally:
+                    await session.disconnect()
         finally:
             await client.stop()
 
         assert captured_exc is not None
         original_msg = str(captured_exc)
-        # Pin the substring our errors.yaml:P4 rule keys on. If the backend
+        # Pin the substrings our errors.yaml:P4 rule keys on. If the backend
         # rewords this message, this assertion fails BEFORE the translation
         # step, telling us exactly what to update.
-        assert "is not supported for model" in original_msg, (
+        assert "does not support" in original_msg or "is not supported for model" in original_msg, (
             f"Live SDK error message no longer contains the substring "
             f"errors.yaml:P4 keys on. Current message: {original_msg!r}. "
             f"Update the string_patterns rule and this assertion together."
@@ -1285,7 +1287,7 @@ class TestLayer2SDKRejectMatchesErrorTranslation:
         )
         assert isinstance(translated, kernel_errors.ConfigurationError), (
             f"errors.yaml:P4 substring rule failed to map the live SDK "
-            f"send-time rejection to ConfigurationError; got "
+            f"rejection to ConfigurationError; got "
             f"{type(translated).__name__} instead. This breaks the "
             f"Layer-1/Layer-2 same-class contract documented in "
             f"contracts/provider-protocol.md MUST:11."

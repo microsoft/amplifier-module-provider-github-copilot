@@ -46,10 +46,10 @@ class CopilotModelInfo:
         supported_reasoning_efforts: Tuple of supported reasoning effort levels
         default_reasoning_effort: Default reasoning effort level
         context_window_default: Default-tier prompt budget (max_prompt_tokens),
-            from billing.token_prices.context_max ELSE limits.max_prompt_tokens.
+            from billing.token_prices.max_prompt_tokens ELSE limits.max_prompt_tokens.
             Feeds the compaction budget when the long tier is off. 0 => unknown.
         context_window_long: Long-tier prompt budget, from
-            billing.token_prices.long_context.context_max ELSE context_window_default.
+            billing.token_prices.long_context.max_prompt_tokens ELSE context_window_default.
             0 => no long tier (enable_long_context becomes a no-op for the model).
     """
 
@@ -140,9 +140,8 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
             if context_window is None or context_window <= 0:
                 context_window = default_context
 
-        # The SDK's convenience list_models() discards max_output_tokens.
-        # The public typed RPC retains it, even for models whose prompt budget
-        # equals the context ceiling (where subtraction incorrectly yields 0).
+        # Prefer the advertised output limit: it stays correct for models whose
+        # prompt budget equals the context ceiling, where subtraction yields 0.
         advertised_output = getattr(limits, "max_output_tokens", None)
         if isinstance(advertised_output, int) and advertised_output > 0:
             max_output_tokens = advertised_output
@@ -165,6 +164,9 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
             supports_vision = False
             supports_reasoning_effort = False
         else:
+            # Never populated today: the SDK parsers read "toolCalls" but the
+            # runtime sends "tool_calls", so this stays None for every model.
+            # Fixed upstream, this lights up with no change here (issue pending).
             supports_tools = getattr(supports, "tool_calls", None) is True
             supports_vision = supports.vision if supports.vision is not None else False
             supports_reasoning_effort = (
@@ -192,10 +194,10 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
     if billing is not None:
         token_prices = billing.token_prices
         if token_prices is not None:
-            billing_default = token_prices.context_max
+            billing_default = token_prices.max_prompt_tokens
             long_prices = token_prices.long_context
             if long_prices is not None:
-                billing_long = long_prices.context_max
+                billing_long = long_prices.max_prompt_tokens
 
     # Default-tier budget: billed prompt budget ELSE the limits' max_prompt_tokens
     # ELSE the static policy fallback. Long-tier budget collapses to default when

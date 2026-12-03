@@ -15,7 +15,7 @@ from typing import Any
 
 @dataclass
 class MockData:
-    """Realistic SDK Data dataclass matching copilot.generated.session_events.Data.
+    """Realistic SDK Data dataclass matching copilot.session_events.Data.
 
     This is the shape returned by sdk_session.send_and_wait().
 

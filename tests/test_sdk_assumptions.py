@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import typing
 from pathlib import Path
 from typing import Any, cast
 
@@ -49,11 +50,9 @@ class TestSDKImportAssumptions:
         The provider's ``CopilotClientWrapper.session()`` builds a ``session_config``
         dict (sdk_adapter/client.py) and unpacks it via
         ``await client.create_session(**session_config)``. The receiving
-        signature is broad (the SDK accepts ~30 keyword args plus ``**kwargs``),
-        and the project-local stub at ``typings/copilot/__init__.pyi`` declares
-        a permissive ``**kwargs: Any`` for the long tail. That permissiveness
-        means a typo on either side (provider or stub) is type-invisible — only
-        the live SDK will reject an unknown keyword at runtime.
+        signature is broad (the SDK accepts ~30 keyword args), so a typo or an
+        upstream rename on the provider side is only caught by the live SDK at
+        runtime.
 
         This test pins the live SDK's parameter set against the kwargs the
         provider actually forwards, so an upstream rename (e.g.
@@ -65,56 +64,39 @@ class TestSDKImportAssumptions:
         # Contract: sdk-boundary:MinimalMode:MUST:1-6 (minimal-mode kwargs)
         """
         # Authoritative: every keyword the provider forwards must remain a real
-        # parameter of CopilotClient.create_session in the installed SDK.
+        # parameter of CopilotClient.create_session in the installed SDK, and
+        # every key inside a grouped option must remain a field of that group's
+        # TypedDict.
         # Sources:
-        #   - sdk_adapter/client.py session() body (model, tools, available_tools,
-        #     streaming, on_permission_request, hooks, model_capabilities,
-        #     reasoning_effort)
-        #   - sdk_adapter/client.py _minimal_mode_session_config() (infinite_sessions,
-        #     enable_config_discovery, mcp_servers, skill_directories, custom_agents,
-        #     commands)
-        provider_forwarded_kwargs: frozenset[str] = frozenset(
-            {
-                "model",
-                "tools",
-                "available_tools",
-                "streaming",
-                "on_permission_request",
-                "hooks",
-                "model_capabilities",
-                "reasoning_effort",
-                "infinite_sessions",
-                "enable_config_discovery",
-                "mcp_servers",
-                "skill_directories",
-                "custom_agents",
-                "commands",
-                # b10 MinimalMode:MUST:7-15 — 9 defense-in-depth pins
-                # forwarded by _minimal_mode_session_config(). See
-                # contracts/sdk-boundary.md v1.10 History row and
-                # config/_sdk_protection.py for the wire shape.
-                "enable_session_store",
-                "enable_skills",
-                "enable_file_hooks",
-                "enable_host_git_operations",
-                "enable_on_demand_instruction_discovery",
-                "skip_embedding_retrieval",
-                "embedding_cache_storage",
-                "enable_session_telemetry",
-                "mcp_oauth_token_storage",
-                # v1.0.2 MinimalMode:MUST:16 — the mode-gated `memory` pin,
-                # forwarded by _minimal_mode_session_config() alongside the
-                # MUST:7-15 pins above. create_session declares it as
-                # `memory: MemoryConfiguration | None` (v1.0.2 client.py:1612);
-                # pinning it here makes a future SDK rename/removal FAIL at this
-                # signature guard instead of silently escaping to live/prod.
-                "memory",
-                # v1.0.15 MinimalMode:MUST:17-18: the mode-gated
-                # `custom_agents_local_only` and `enable_experimental_mode` pins.
-                "custom_agents_local_only",
-                "enable_experimental_mode",
-            }
-        )
+        #   - sdk_adapter/client.py session() body
+        #   - sdk_adapter/client.py _minimal_mode_session_config()
+        provider_forwarded_kwargs: dict[str, frozenset[str]] = {
+            "model": frozenset(),
+            "system_message": frozenset(),
+            "enable_config_discovery": frozenset(),
+            "tools": frozenset({"definitions", "available_tools"}),
+            "events": frozenset({"streaming"}),
+            "permissions": frozenset({"on_request"}),
+            "hooks": frozenset({"handlers", "enable_repository_hooks"}),
+            "inference": frozenset({"capabilities", "reasoning_effort", "context_tier"}),
+            "mcp": frozenset({"servers", "oauth_token_storage"}),
+            "skills": frozenset({"directories", "enabled"}),
+            "agents": frozenset({"definitions", "local_discovery_only"}),
+            "interaction": frozenset({"commands"}),
+            "state": frozenset(
+                {
+                    "infinite_sessions",
+                    "enable_cross_session_store",
+                    "skip_embedding_retrieval",
+                    "embedding_cache_storage",
+                    "memory",
+                }
+            ),
+            "git": frozenset({"enable_host_git_operations"}),
+            "instructions": frozenset({"on_demand_discovery", "skip_custom_instructions"}),
+            "github": frozenset({"telemetry_enabled"}),
+            "experiments": frozenset({"enable_experimental_mode"}),
+        }
 
         sig = inspect.signature(sdk_module.CopilotClient.create_session)
         sdk_param_names: set[str] = set(sig.parameters.keys())
@@ -122,20 +104,32 @@ class TestSDKImportAssumptions:
             p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
 
-        missing = sorted(provider_forwarded_kwargs - sdk_param_names)
+        missing = sorted(set(provider_forwarded_kwargs) - sdk_param_names)
         # If the SDK exposes **kwargs, an unknown name is technically still
         # accepted at the signature level, but that defeats the purpose of the
         # pin: we want a rename to FAIL here, not be silently swallowed. So
         # require every forwarded keyword to be a NAMED parameter on the SDK.
         assert not missing, (
-            "github-copilot-sdk drift: CopilotClient.create_session no longer "
+            "microsoft-copilot-sdk drift: CopilotClient.create_session no longer "
             "declares the following keyword(s) the provider forwards: "
             f"{missing}. Either the SDK renamed/removed them (update "
-            "sdk_adapter/client.py and typings/copilot/__init__.pyi to match) "
+            "sdk_adapter/client.py to match) "
             "or the provider added a keyword that was never on the SDK "
-            "(remove it from session_config). The stub's `**kwargs: Any` "
-            f"escape hatch hides this at type-check time. "
+            "(remove it from session_config). "
             f"(SDK accepts **kwargs: {accepts_var_keyword})"
+        )
+
+        hints = typing.get_type_hints(sdk_module.CopilotClient.create_session)
+        missing_fields: list[str] = []
+        for group, fields in provider_forwarded_kwargs.items():
+            if not fields:
+                continue
+            (option_cls,) = (a for a in typing.get_args(hints[group]) if a is not type(None))
+            declared = typing.get_type_hints(option_cls).keys()
+            missing_fields.extend(f"{group}.{name}" for name in sorted(fields - declared))
+        assert not missing_fields, (
+            f"create_session option groups no longer declare: {missing_fields}. "
+            "Update the provider's grouped session_config to match the SDK."
         )
 
     def test_client_has_start_stop(self, sdk_module: Any) -> None:
@@ -146,69 +140,13 @@ class TestSDKImportAssumptions:
         assert inspect.iscoroutinefunction(sdk_module.CopilotClient.start)
         assert inspect.iscoroutinefunction(sdk_module.CopilotClient.stop)
 
-    def test_copilot_client_constructor_accepts_pinned_sdk_kwargs(self, sdk_module: Any) -> None:
-        """CopilotClient must expose the b10 keyword constructor surface.
-
-        # Contract: sdk-boundary:Auth:MUST:1
-
-        Verifies the provider's direct-kwarg wiring remains aligned.
-        """
-        from pathlib import Path
-
-        from copilot import CopilotClient  # type: ignore[import-untyped]
-
-        assert isinstance(CopilotClient, type), (
-            "CopilotClient must be a class importable from copilot"
-        )
-
-        copilot_ctor: Any = CopilotClient
-        instance = copilot_ctor(
-            base_directory=str(Path.cwd() / "logs" / ".pytest-sdk-assumptions-home"),
-            github_token="test-token",
-            log_level="info",
-            env={},
-            mode="copilot-cli",
-        )
-        assert isinstance(instance, CopilotClient), (
-            "Pinned-sdk kwargs must construct a CopilotClient instance, "
-            "not a proxy or exception object (SDKSurface:MUST:8)"
-        )
-        assert inspect.iscoroutinefunction(instance.start), (
-            "Constructed CopilotClient must expose async start() — "
-            "proves the pinned kwarg surface returned a live client"
-        )
-
-    def test_copilot_client_constructor_is_keyword_only(self, sdk_module: Any) -> None:
-        """CopilotClient.__init__ must keep keyword-only constructor semantics.
-
-        If keyword-only enforcement is relaxed, positional config objects can
-        silently bypass the expected b10 constructor surface.
-
-        # Contract: sdk-boundary:SDKSurface:MUST:3
-        """
-        signature = inspect.signature(sdk_module.CopilotClient.__init__)
-        positional = [
-            p
-            for p in signature.parameters.values()
-            if p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            )
-            and p.name != "self"
-        ]
-        observed = [p.name for p in positional]
-        assert positional == [], (
-            f"CopilotClient.__init__ must be keyword-only; got positional params {observed}"
-        )
-
     def test_permission_decision_reject_importable(self) -> None:
         """The b10 rejection variant is constructed without a kind argument.
 
         Contract: sdk-boundary:SDKSurface:MUST:1b
         """
         require_sdk()
-        rpc_mod = cast(Any, importlib.import_module("copilot.generated.rpc"))
+        rpc_mod = cast(Any, importlib.import_module("copilot.rpc"))
 
         rejection = rpc_mod.PermissionDecisionReject()
 
@@ -228,9 +166,10 @@ class TestSDKImportAssumptions:
             copilot.CopilotClient("/positional/path")
 
     def test_constructor_accepts_documented_kwargs(self, tmp_path: Path) -> None:
-        """The b10 client constructor accepts the documented process kwargs.
+        """The 2.x client constructor accepts the documented runtime kwargs.
 
         Contract: sdk-boundary:SDKSurface:MUST:8
+        Contract: sdk-boundary:Auth:MUST:1
         """
         copilot = cast(
             Any,
@@ -239,28 +178,15 @@ class TestSDKImportAssumptions:
         client_cls = cast(Any, copilot.CopilotClient)
 
         client = client_cls(
-            base_directory=str(tmp_path),
-            github_token="t",
-            log_level="info",
-            env={"X": "1"},
-            mode="copilot-cli",
+            mode="coding-agent",
+            runtime=copilot.RuntimeConnection.for_spawned_stdio(
+                env={"X": "1"}, base_directory=str(tmp_path)
+            ),
+            observability={"log_level": "info"},
+            github={"token": "t"},
         )
 
         assert isinstance(client, client_cls)
-
-    def test_mode_default_is_copilot_cli(self) -> None:
-        """The b10 runtime defaults clients to copilot-cli mode after install.
-
-        Contract: sdk-boundary:SDKSurface:MUST:8
-        """
-        copilot = cast(
-            Any,
-            require_sdk(),
-        )
-
-        signature = inspect.signature(copilot.CopilotClient.__init__)
-
-        assert signature.parameters["mode"].default == "copilot-cli"
 
     def test_model_info_capabilities_is_required(self, sdk_module: Any) -> None:
         """ModelInfo.capabilities must be a required field with no default.
@@ -274,9 +200,9 @@ class TestSDKImportAssumptions:
         """
         import dataclasses
 
-        from copilot.client import ModelInfo  # type: ignore[import-untyped]
+        from copilot.rpc import Model  # type: ignore[import-untyped]
 
-        fields_by_name = {f.name: f for f in dataclasses.fields(ModelInfo)}  # pyright: ignore[reportArgumentType]
+        fields_by_name = {f.name: f for f in dataclasses.fields(Model)}  # pyright: ignore[reportArgumentType]
         capabilities = fields_by_name["capabilities"]
         assert capabilities.default is dataclasses.MISSING
         assert capabilities.default_factory is dataclasses.MISSING
@@ -331,36 +257,29 @@ class TestModelBillingServerShapeTolerance:
         """The exact GitHub server-shape payload MUST parse without raising.
 
         Reproduces the live GitHub server-shape payload that aborted SDK
-        v0.3.0's parser: a ``billing`` block with ``restricted_to`` and
-        ``token_prices`` but no ``multiplier``. v1.0.0b4+ returns a
+        v0.3.0's parser: a ``billing`` block with ``tokenPrices`` but no
+        ``multiplier``. v1.0.0b4+ returns a
         ``ModelBilling`` with ``multiplier`` absent or ``None``.
 
         Contract: sdk-boundary:SDKSurface:MUST:7 — ModelBilling.from_dict
-        tolerates the live server shape (restricted_to + token_prices, no
+        tolerates the live server shape (tokenPrices, no
         multiplier) without raising; multiplier stays optional.
         """
-        from copilot.client import ModelBilling  # type: ignore[import-untyped]
+        from copilot.rpc import ModelBilling  # type: ignore[import-untyped]
 
         # Exact shape captured from live `models.list` JSON-RPC response.
         live_server_shape = {
-            "restricted_to": [
-                "pro",
-                "pro_plus",
-                "individual_trial",
-                "business",
-                "enterprise",
-                "max",
-            ],
-            "token_prices": {
-                "batch_size": 1_000_000,
-                "cache_price": 30_000_000_000,
-                "input_price": 300_000_000_000,
-                "output_price": 1_500_000_000_000,
+            "tokenPrices": {
+                "batchSize": 1_000_000,
+                "cacheReadPrice": 30_000_000_000,
+                "inputPrice": 300_000_000_000,
+                "outputPrice": 1_500_000_000_000,
             },
         }
 
         # MUST NOT raise — the whole point of the v1.0.0b4 fix.
         billing = ModelBilling.from_dict(live_server_shape)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue]
+        assert getattr(billing.token_prices, "input_price", None) == 300_000_000_000
 
         # Multiplier MUST be absent / None (not invented as 0.0 or 1.0).
         multiplier = getattr(billing, "multiplier", None)  # pyright: ignore[reportUnknownArgumentType]
@@ -377,7 +296,7 @@ class TestModelBillingServerShapeTolerance:
         shape must parse — proving ``list_models()`` will not abort on
         the first billing-having model in the batch.
         """
-        from copilot.client import ModelInfo  # type: ignore[import-untyped]
+        from copilot.rpc import Model  # type: ignore[import-untyped]
 
         live_model_payload = {
             "id": "claude-sonnet-4.6",
@@ -398,21 +317,20 @@ class TestModelBillingServerShapeTolerance:
                 },
             },
             "billing": {
-                "restricted_to": ["pro", "business", "enterprise"],
-                "token_prices": {
-                    "batch_size": 1_000_000,
-                    "cache_price": 30_000_000_000,
-                    "input_price": 300_000_000_000,
-                    "output_price": 1_500_000_000_000,
+                "tokenPrices": {
+                    "batchSize": 1_000_000,
+                    "cacheReadPrice": 30_000_000_000,
+                    "inputPrice": 300_000_000_000,
+                    "outputPrice": 1_500_000_000_000,
                 },
             },
         }
 
         # MUST NOT raise — this is the exact path list_models() walks.
-        model = ModelInfo.from_dict(live_model_payload)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue]
+        model = Model.from_dict(live_model_payload)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAttributeAccessIssue]
         model_id: str = getattr(model, "id", "")  # pyright: ignore[reportUnknownArgumentType]
         billing = getattr(model, "billing", None)  # pyright: ignore[reportUnknownArgumentType]
-        from copilot.client import ModelBilling  # type: ignore[import-untyped]
+        from copilot.rpc import ModelBilling  # type: ignore[import-untyped]
 
         assert model_id == "claude-sonnet-4.6"
         # isinstance check IS the existence check (None is not a ModelBilling),
@@ -451,7 +369,7 @@ class TestPermissionRequestResultV030Schema:
         """
         from typing import get_args
 
-        from copilot.generated.rpc import PermissionDecisionReject  # type: ignore[import-untyped]
+        from copilot.rpc import PermissionDecisionReject  # type: ignore[import-untyped]
         from copilot.session import PermissionRequestResult  # type: ignore[import-untyped]
 
         members = get_args(PermissionRequestResult)
@@ -514,11 +432,12 @@ class TestPermissionRequestResultV030Schema:
         )
         # b10: PermissionDecisionReject is a @dataclass; 'kind' is ClassVar (not a field),
         # 'feedback' is the only instance field.
-        from copilot.generated.rpc import (  # type: ignore[import-untyped]
+        from copilot.rpc import (  # type: ignore[import-untyped]
             PermissionDecisionReject as _RejCls,
         )
 
-        actual_fields = tuple(f.name for f in dataclasses.fields(_RejCls))
+        reject_cls: Any = _RejCls
+        actual_fields = tuple(f.name for f in dataclasses.fields(reject_cls))
         assert actual_fields == ("feedback",), (
             f"PermissionDecisionReject dataclass fields={actual_fields!r}, "
             "expected exactly ('feedback',). "
@@ -537,7 +456,7 @@ class TestPermissionRequestResultV030Schema:
         Contract: sdk-boundary:SDKSurface:MUST:1
         Contract: deny-destroy:PermissionRequest:MUST:2
         """
-        from copilot.generated.rpc import (  # type: ignore[import-untyped]
+        from copilot.rpc import (  # type: ignore[import-untyped]
             PermissionDecisionReject,
         )
 
@@ -563,115 +482,57 @@ class TestPermissionRequestResultV030Schema:
 
 
 @pytest.mark.sdk_assumption
-class TestReasoningEffortLiteralPin:
+class TestReasoningEffortPin:
     """Pin ``CopilotClient.create_session(reasoning_effort=...)`` against the
-    live SDK ``ReasoningEffort`` Literal so SDK additions/renames fail loudly
-    here instead of silently weakening the provider's type contract.
+    SDK ``ReasoningEffort`` type so SDK changes fail loudly here instead of
+    silently weakening the provider's type contract.
 
     Contract: sdk-boundary:Session:MUST:1
 
-    Mutation check: change the SDK ``create_session(reasoning_effort=...)``
-    annotation from ``ReasoningEffort | None`` to ``str | None`` and this
-    test goes red because the union member is no longer the Literal.
+    Mutation check: remove the ``reasoning_effort`` parameter from the SDK
+    ``create_session`` signature and the annotation test goes red.
     """
 
     def test_create_session_reasoning_effort_annotation_is_literal(self, sdk_module: Any) -> None:
-        """``CopilotClient.create_session(reasoning_effort=...)`` MUST be typed
+        """``create_session(inference={"reasoning_effort": ...})`` MUST be typed
         as ``ReasoningEffort | None`` so the provider's pre-validated value
-        is type-compatible at the SDK boundary. If the SDK switches the
-        annotation to ``str | None`` (loosening) or removes it entirely, our
-        Layer-1 vs Layer-2 split needs to be re-evaluated.
+        is type-compatible at the SDK boundary. If the SDK renames or removes
+        the field, our Layer-1 vs Layer-2 split needs to be re-evaluated.
         """
         import inspect
         from types import UnionType
-        from typing import Union, get_args, get_origin
+        from typing import Union, get_args, get_origin, get_type_hints
 
         sig = inspect.signature(sdk_module.CopilotClient.create_session)
-        # Direct subscript — KeyError fails loud if the parameter is renamed
-        # or removed, with a more useful message than an `is not None` check.
-        try:
-            param = sig.parameters["reasoning_effort"]
-        except KeyError as exc:
-            pytest.fail(
-                "create_session lost the reasoning_effort named parameter. "
-                f"Provider forwarding chain is broken. Available params: "
-                f"{sorted(sig.parameters.keys())!r} ({exc})"
-            )
-
-        ann = param.annotation
-        # Resolve string-form annotations from `from __future__ import annotations`
-        if isinstance(ann, str):
-            from copilot.client import ReasoningEffort as _RE  # noqa: F401
-
-            ann = eval(ann, {"ReasoningEffort": _RE, "None": None})
+        assert "inference" in sig.parameters, (
+            "create_session lost the grouped 'inference' option. "
+            f"Provider forwarding chain is broken. Available params: "
+            f"{sorted(sig.parameters.keys())!r}"
+        )
+        (options_cls,) = (
+            a
+            for a in get_args(get_type_hints(sdk_module.CopilotClient.create_session)["inference"])
+            if a is not type(None)
+        )
+        # Direct subscript — KeyError fails loud if the field is renamed or removed.
+        ann = get_type_hints(options_cls)["reasoning_effort"]
 
         origin = get_origin(ann)
         assert origin in (Union, UnionType), (
-            f"create_session.reasoning_effort annotation is {ann!r}; "
-            f"expected ReasoningEffort | None."
+            f"inference.reasoning_effort annotation is {ann!r}; expected ReasoningEffort | None."
         )
         members = set(get_args(ann)) - {type(None)}
         assert len(members) == 1, (
-            f"create_session.reasoning_effort union has unexpected members: "
+            f"inference.reasoning_effort union has unexpected members: "
             f"{members!r}; expected exactly ReasoningEffort | None."
         )
         (literal_type,) = members
         from copilot.client import ReasoningEffort  # type: ignore[import-untyped]
 
         assert literal_type is ReasoningEffort, (
-            f"create_session.reasoning_effort is {literal_type!r}; "
+            f"inference.reasoning_effort is {literal_type!r}; "
             f"expected copilot.client.ReasoningEffort. Provider Layer-1 "
             f"allowlist may need to follow the SDK's chosen Literal."
-        )
-
-    def test_fallback_allowlist_is_superset_of_sdk_reasoning_effort_literal(
-        self, sdk_module: Any
-    ) -> None:
-        """``_REASONING_EFFORT_FALLBACK_ALLOWLIST`` MUST be a strict superset of
-        ``frozenset(get_args(ReasoningEffort))``: every SDK Literal member must
-        be present, and the only permitted extras are in ``_KNOWN_EXTRAS``.
-
-        The provider allowlist extends the v1.0.15 SDK Literal with ``"none"``
-        (advertised by the live list_models endpoint; absent from the v1.0.15
-        SDK Literal). Only values documented in
-        ``_KNOWN_EXTRAS`` are allowed to differ from the SDK Literal — any
-        unreviewed addition is a bug.
-
-        Contract: provider-protocol:complete:MUST:11
-
-        Mutation check:
-        - SDK adds ``"ultra"`` but allowlist unchanged → red (missing SDK member).
-        - Constant drops ``"xhigh"`` → red (missing SDK member).
-        - Constant adds ``"banana"`` without adding to _KNOWN_EXTRAS → red.
-        - SDK adds ``"ultra"``; both allowlist and _KNOWN_EXTRAS updated → green.
-        """
-        from typing import get_args
-
-        from copilot.client import ReasoningEffort  # type: ignore[import-untyped]
-
-        from amplifier_module_provider_github_copilot.request_adapter import (
-            _REASONING_EFFORT_FALLBACK_ALLOWLIST,
-        )
-
-        # Values the provider forwards beyond the v1.0.15 SDK Literal.
-        _KNOWN_EXTRAS: frozenset[str] = frozenset({"none"})
-
-        sdk_members = frozenset(get_args(ReasoningEffort))
-
-        # Every SDK member must be in the provider allowlist.
-        missing = sdk_members - _REASONING_EFFORT_FALLBACK_ALLOWLIST
-        assert not missing, (
-            f"_REASONING_EFFORT_FALLBACK_ALLOWLIST is missing SDK members: "
-            f"{sorted(missing)}. Add them to the frozenset in request_adapter.py "
-            f"and update contracts/provider-protocol.md MUST:11."
-        )
-
-        # No unreviewed extras beyond what is explicitly documented.
-        unreviewed = _REASONING_EFFORT_FALLBACK_ALLOWLIST - sdk_members - _KNOWN_EXTRAS
-        assert not unreviewed, (
-            f"_REASONING_EFFORT_FALLBACK_ALLOWLIST has unreviewed extras vs SDK: "
-            f"{sorted(unreviewed)}. Either remove them or add to _KNOWN_EXTRAS "
-            f"with a justifying comment."
         )
 
     def test_reasoning_effort_levels_are_token_safe(self, sdk_module: Any) -> None:
@@ -694,175 +555,58 @@ class TestReasoningEffortLiteralPin:
             f"'/'-joined reasoning= token is unambiguous; offenders: {bad!r}"
         )
 
-    def test_reasoning_effort_type_is_literal_5_values(self, sdk_module: Any) -> None:
-        """SDK ``ReasoningEffort`` MUST be a Literal with exactly 5 members.
+    def test_reasoning_effort_type_is_open_string(self, sdk_module: Any) -> None:
+        """SDK ``ReasoningEffort`` MUST be a plain ``str`` alias (SDK v1.0.35).
 
-        Pins the v1.0.15 SDK surface {low, medium, high, xhigh, max}. The test goes
-        red if the installed SDK's ``ReasoningEffort`` Literal differs from that
-        set, signalling that the provider allowlist and Layer-1 gate need
-        re-evaluation against the changed SDK surface.
+        Since v1.0.35 the SDK no longer enumerates effort levels, so the
+        provider allowlist (``REASONING_EFFORT_LEVELS``) is the only static
+        shape gate and the server rejection (Layer-2) is the only per-model
+        gate. The test goes red if the SDK reintroduces a Literal, signalling
+        that the allowlist must be reconciled with the new member set.
 
-        Contract: sdk-boundary:SDKSurface:MUST:3 (pin SDK Literal surface)
+        Contract: sdk-boundary:SDKSurface:MUST:3 (pin SDK type surface)
         """
-        from typing import Literal, get_args, get_origin
-
         from copilot.client import ReasoningEffort  # type: ignore[import-untyped]
 
-        expected = frozenset({"low", "medium", "high", "xhigh", "max"})
-        actual = frozenset(get_args(ReasoningEffort))
-        assert get_origin(ReasoningEffort) is Literal, (
-            f"ReasoningEffort is no longer a Literal; got {ReasoningEffort!r}. "
-            f"Provider allowlist and Layer-1 gate need re-evaluation."
-        )
-        assert actual == expected, (
-            f"SDK ReasoningEffort Literal changed from expected {sorted(expected)} "
-            f"to {sorted(actual)}.\n"
-            f"  Added in SDK:   {sorted(actual - expected)}\n"
-            f"  Removed in SDK: {sorted(expected - actual)}\n"
-            f"Follow the migration steps in this test's docstring."
-        )
-
-    def test_none_support_in_live_sdk_but_not_in_literal(self, sdk_module: Any) -> None:
-        """Pins that ``"none"`` is advertised by the live GitHub Copilot endpoint
-        and is absent from the v1.0.15 SDK ``ReasoningEffort`` Literal.
-
-        The provider's ``_REASONING_EFFORT_FALLBACK_ALLOWLIST`` includes ``"none"``
-        so cache-miss paths forward it to the SDK's Layer-2 backstop instead of
-        raising a ``ConfigurationError``.
-
-        Contract: provider-protocol:complete:MUST:11 (provider fallback allowlist)
-        """
-        from typing import get_args
-
-        from copilot.client import ReasoningEffort  # type: ignore[import-untyped]
-
-        from amplifier_module_provider_github_copilot.request_adapter import (
-            _REASONING_EFFORT_FALLBACK_ALLOWLIST,
-        )
-
-        sdk_members = frozenset(get_args(ReasoningEffort))
-        assert "none" not in sdk_members, (
-            "SDK ReasoningEffort now includes 'none'. Delete this test, remove "
-            "'none' from _KNOWN_EXTRAS in test_fallback_allowlist_is_superset*, "
-            "and sync contracts/provider-protocol.md MUST:11."
-        )
-        assert "none" in _REASONING_EFFORT_FALLBACK_ALLOWLIST, (
-            "_REASONING_EFFORT_FALLBACK_ALLOWLIST must contain 'none'; the v1.0.15 "
-            "fallback path forwards it to the SDK Layer-2 backstop."
+        assert ReasoningEffort is str, (
+            f"ReasoningEffort is no longer a plain str; got {ReasoningEffort!r}. "
+            f"Reconcile REASONING_EFFORT_LEVELS in request_adapter.py with the "
+            f"new SDK type and sync contracts/provider-protocol.md MUST:11."
         )
 
 
 @pytest.mark.sdk_assumption
 class TestOverrideDataclassShapes:
-    """Pin the SDK shapes of ``ModelSupportsOverride`` and
-    ``ModelVisionLimitsOverride`` so the corresponding stubs in
-    ``typings/copilot/__init__.pyi`` cannot silently drift.
+    """Pin the override dataclass fields the provider constructs.
+
+    The provider sets ``max_tokens`` via
+    ``ModelCapabilitiesOverride(limits=ModelCapabilitiesOverrideLimits(max_output_tokens=N))``.
 
     Contract: sdk-boundary:SDKSurface:MUST:3
-    Contract: sdk-boundary:SDKSurface:MUST:4
-
-    Mutation check: rename ``vision`` → ``visions`` on
-    ``copilot.ModelSupportsOverride`` (SDK side) or in the stub and this
-    test goes red because the field-name tuples no longer match.
     """
 
-    def test_model_supports_override_dataclass_shape(self, sdk_module: Any) -> None:
+    def test_capabilities_override_carries_output_limit(self, sdk_module: Any) -> None:
         import dataclasses
 
-        cls = sdk_module.ModelSupportsOverride
-        assert dataclasses.is_dataclass(cls), (
-            f"ModelSupportsOverride is no longer a dataclass: {type(cls).__name__}"
+        override_fields = {f.name for f in dataclasses.fields(sdk_module.ModelCapabilitiesOverride)}
+        limits_fields = {
+            f.name for f in dataclasses.fields(sdk_module.ModelCapabilitiesOverrideLimits)
+        }
+        assert "limits" in override_fields, (
+            f"ModelCapabilitiesOverride lost 'limits': {sorted(override_fields)}"
         )
-        names = tuple(f.name for f in dataclasses.fields(cls))
-        assert names == ("vision", "reasoning_effort"), (
-            f"ModelSupportsOverride field names drifted: {names!r}; "
-            f"expected ('vision', 'reasoning_effort'). Update the stub at "
-            f"typings/copilot/__init__.pyi (ModelSupportsOverride) to match."
-        )
-        for f in dataclasses.fields(cls):
-            assert f.default is None, (
-                f"ModelSupportsOverride.{f.name} default is {f.default!r}; stub claims None."
-            )
-
-    def test_model_vision_limits_override_dataclass_shape(self, sdk_module: Any) -> None:
-        import dataclasses
-
-        cls = sdk_module.ModelVisionLimitsOverride
-        assert dataclasses.is_dataclass(cls), (
-            f"ModelVisionLimitsOverride is no longer a dataclass: {type(cls).__name__}"
-        )
-        names = tuple(f.name for f in dataclasses.fields(cls))
-        assert names == (
-            "supported_media_types",
-            "max_prompt_images",
-            "max_prompt_image_size",
-        ), (
-            f"ModelVisionLimitsOverride field names drifted: {names!r}; "
-            f"expected (supported_media_types, max_prompt_images, "
-            f"max_prompt_image_size). Update the stub at "
-            f"typings/copilot/__init__.pyi (ModelVisionLimitsOverride)."
-        )
-        for f in dataclasses.fields(cls):
-            assert f.default is None, (
-                f"ModelVisionLimitsOverride.{f.name} default is {f.default!r}; stub claims None."
-            )
-
-
-@pytest.mark.sdk_assumption
-class TestReasoningEffortReExportedAtSessionPath:
-    """``copilot.session.ReasoningEffort`` MUST be the SAME object as
-    ``copilot.client.ReasoningEffort``. ``typings/copilot/session.pyi``
-    declares the alias under the assumption that the SDK mirrors the symbol
-    at both paths. If the SDK ever drops the session-module re-export, the
-    stub becomes a fictional surface.
-
-    Contract: sdk-boundary:SDKSurface:MUST:2
-    """
-
-    def test_session_module_reasoning_effort_mirrors_client(self) -> None:
-        from copilot.client import ReasoningEffort as _ClientRE  # type: ignore[import-untyped]
-        from copilot.session import ReasoningEffort as _SessionRE  # type: ignore[import-untyped]
-
-        assert _SessionRE is _ClientRE, (
-            "copilot.session.ReasoningEffort and copilot.client.ReasoningEffort "
-            f"are not the same object: {_SessionRE!r} vs {_ClientRE!r}. "
-            "Either remove the ReasoningEffort declaration from "
-            "typings/copilot/session.pyi or update both stubs to reflect the "
-            "actual canonical home."
-        )
-
-
-@pytest.mark.sdk_assumption
-class TestCopilotSessionWorkspacePathIsCachedProperty:
-    """``CopilotSession.workspace_path`` MUST be a ``functools.cached_property``.
-    The stub declares it as ``@property`` (the standard stub equivalent
-    for read-only computed attributes); if the SDK changes it to a plain
-    instance attribute, callers that assign through the stub will silently
-    bypass intended caching semantics.
-
-    Contract: sdk-boundary:SDKSurface:MUST:5
-    """
-
-    def test_workspace_path_is_cached_property(self) -> None:
-        import functools
-        import inspect
-
-        from copilot.session import CopilotSession  # type: ignore[import-untyped]
-
-        attr = inspect.getattr_static(CopilotSession, "workspace_path", None)
-        assert isinstance(attr, functools.cached_property), (
-            f"CopilotSession.workspace_path is no longer functools.cached_property; "
-            f"got {type(attr).__name__ if attr is not None else 'missing'}. "
-            f"Update the stub at typings/copilot/__init__.pyi (CopilotSession.workspace_path)."
+        assert "max_output_tokens" in limits_fields, (
+            f"ModelCapabilitiesOverrideLimits lost 'max_output_tokens': {sorted(limits_fields)}"
         )
 
 
 @pytest.mark.sdk_assumption
 class TestCopilotSessionSendSignaturePin:
     """``CopilotSession.send`` MUST accept exactly one positional argument
-    (``prompt``) and seven keyword-only arguments (``attachments``,
+    (``prompt``) and nine keyword-only arguments (``attachments``,
     ``source``, ``mode``, ``agent_mode``, ``request_headers``,
-    ``display_prompt``, ``response_schema``). The provider's
+    ``display_prompt``, ``client_turn_id``, ``response_schema``,
+    ``max_tool_turns``). The provider's
     ``CopilotClientWrapper`` calls ``session.send(prompt, attachments=...)``;
     the in-tree mock at ``tests/fixtures/sdk_mocks.py`` mirrors the full
     surface so unit tests don't drift from production behaviour. If the SDK
@@ -908,7 +652,9 @@ class TestCopilotSessionSendSignaturePin:
             {
                 "agent_mode",
                 "attachments",
+                "client_turn_id",
                 "display_prompt",
+                "max_tool_turns",
                 "mode",
                 "request_headers",
                 "response_schema",

@@ -20,10 +20,6 @@ from typing import Any
 # Single source of truth for pytest detection (defined in _platform.py).
 from .._platform import is_pytest_running
 
-# Re-export SDK-independent utilities for backward compatibility.
-# New code should import directly from sdk_adapter (the membrane).
-from ._spec_utils import get_copilot_spec_origin
-
 # =============================================================================
 # SDK imports - THE ONLY PLACE IN THE CODEBASE where SDK is imported
 # =============================================================================
@@ -37,8 +33,9 @@ CopilotClient: Any
 PermissionDecisionReject: Any
 PermissionRequestResult: Any
 ModelCapabilitiesOverride: Any
-ModelLimitsOverride: Any
+ModelCapabilitiesOverrideLimits: Any
 ModelsListRequest: Any
+RuntimeConnection: Any
 
 if _SKIP_SDK_CHECK:
     # Test mode: provide None stubs that tests can mock
@@ -46,31 +43,36 @@ if _SKIP_SDK_CHECK:
     PermissionDecisionReject = None  # type: ignore[misc,assignment]
     PermissionRequestResult = None  # type: ignore[misc,assignment]
     ModelCapabilitiesOverride = None  # type: ignore[misc,assignment]
-    ModelLimitsOverride = None  # type: ignore[misc,assignment]
+    ModelCapabilitiesOverrideLimits = None  # type: ignore[misc,assignment]
     ModelsListRequest = None  # type: ignore[misc,assignment]
+    RuntimeConnection = None  # type: ignore[misc,assignment]
 else:
     try:
-        from copilot import CopilotClient  # type: ignore[import-untyped,no-redef]
+        from copilot import (  # type: ignore[import-untyped,no-redef]
+            CopilotClient,
+            RuntimeConnection,
+        )
     except ImportError as e:
         raise ImportError(
-            "github-copilot-sdk not installed. Install with: pip install github-copilot-sdk"
+            "microsoft-copilot-sdk not installed (or damaged: github-copilot-sdk shares the "
+            "copilot package, so uninstall it first). "
+            "Install with: pip install --force-reinstall microsoft-copilot-sdk"
         ) from e
 
     # Per-session capability overrides (e.g. max_output_tokens cap) used by
     # client.session() to honor ChatRequest.max_tokens.
     # Contract: provider-protocol:complete:MUST:10
-    from copilot import (  # type: ignore[import-untyped,no-redef]
-        ModelCapabilitiesOverride,
-        ModelLimitsOverride,
-    )
+    from copilot import ModelCapabilitiesOverride  # type: ignore[import-untyped,no-redef]
 
-    # TODO(maintainer 2026): generated.rpc is part of the SDK boundary surface per ImportQuarantine:MUST:7 (carve-out).  # noqa: E501
-    from copilot.generated.rpc import (  # type: ignore[import-untyped,no-redef]
+    # copilot.rpc is the SDK's public home for generated protocol types; the
+    # private copilot._generated package is never imported (ImportQuarantine:MUST:7).
+    from copilot.rpc import (  # type: ignore[import-untyped,no-redef]
+        ModelCapabilitiesOverrideLimits,
+        ModelsListRequest,
         PermissionDecisionReject,
     )
-    from copilot.rpc import ModelsListRequest  # type: ignore[import-untyped,no-redef]
 
-    # b10 type alias: PermissionDecision | PermissionNoResult. Not a constructor.
+    # Type alias: PermissionDecision | PermissionNoResult. Not a constructor.
     # Contract: sdk-boundary:SDKSurface:MUST:1a
     from copilot.session import (  # type: ignore[import-untyped]
         PermissionRequestResult,  # type: ignore[no-redef]
@@ -96,6 +98,24 @@ def make_permission_denied() -> Any:
     if PermissionDecisionReject is not None:
         return PermissionDecisionReject()  # type: ignore[return-value]
     return SimpleNamespace(kind="reject", feedback=None)
+
+
+def make_spawned_runtime(env: dict[str, str], base_directory: str) -> Any:
+    """Build the SDK connection that runs the runtime as a child process over stdio.
+
+    SDK 2.x defaults to an in-process runtime, which has no scrubbable
+    environment, no PID, no crash isolation from the host process and no
+    bounded teardown. The provider's isolation wiring depends on a child
+    process, so the transport is always explicit.
+
+    Test-mode fallback (SKIP_SDK_CHECK=1 sets ``RuntimeConnection = None``)
+    returns a structural stand-in carrying the same inputs.
+
+    Contract: filesystem-layout:Wiring:MUST:1/2/5
+    """
+    if RuntimeConnection is not None:
+        return RuntimeConnection.for_spawned_stdio(env=env, base_directory=base_directory)
+    return SimpleNamespace(kind="spawned_stdio", env=env, base_directory=base_directory)
 
 
 def make_models_list_request() -> Any:
@@ -125,10 +145,9 @@ SubprocessConfig: Any = None
 __all__ = [
     "CopilotClient",
     "ModelCapabilitiesOverride",
-    "ModelLimitsOverride",
+    "ModelCapabilitiesOverrideLimits",
     "PermissionDecisionReject",
     "PermissionRequestResult",
     "SubprocessConfig",
     "make_permission_denied",
-    "get_copilot_spec_origin",  # Re-export from _spec_utils
 ]

@@ -25,9 +25,9 @@ class SessionConfig:
     Field Mapping (this dataclass -> SDK session config):
     - model -> session_config["model"]
     - system_prompt -> session_config["system_message"]["content"] (with mode="replace")
-    - max_tokens -> model_capabilities=ModelCapabilitiesOverride(
-                       limits=ModelLimitsOverride(max_output_tokens=N)
-                   ) in create_session (SDK v0.3.0+)
+    - max_tokens -> inference={"capabilities": ModelCapabilitiesOverride(
+                       limits=ModelCapabilitiesOverrideLimits(max_output_tokens=N)
+                   )} in create_session
 
     See client.py:session() for the actual SDK session config construction.
 
@@ -217,9 +217,8 @@ class SDKToolWrapper:
 
     The SDK accesses these attributes in TWO code paths:
 
-    1. client.py: Building tool definitions for API
-       - tool.name, tool.description, tool.parameters
-       - tool.overrides_built_in_tool, tool.skip_permission
+    1. session.py: Building the wire tool definition
+       - every field of ``copilot.tools.Tool`` (see the attribute block below)
 
     2. session.py: Registering tool handlers locally
        - tool.handler (checked with 'if not tool.handler: continue')
@@ -268,6 +267,16 @@ class SDKToolWrapper:
     # attribute the SDK raises AttributeError on every tool-forwarding turn.
     # Contract: sdk-boundary:ToolForwarding:MUST:2
     is_terminal: bool = False
+    # The SDK reads these four attributes when building the wire definition
+    # (copilot/session.py `_tool_to_wire_definition`). The defaults
+    # (None / False) omit the keys; Amplifier owns tool execution, so none of
+    # these hints apply. Without the attributes every tool-forwarding turn
+    # raises AttributeError.
+    # Contract: sdk-boundary:ToolForwarding:MUST:2
+    namespace: Any = None
+    idempotent: bool = False
+    exposure: Any = None
+    only_overrides_built_in_tool: bool = False
 
 
 def convert_tools_for_sdk(tools: list[Any]) -> list[SDKToolWrapper]:

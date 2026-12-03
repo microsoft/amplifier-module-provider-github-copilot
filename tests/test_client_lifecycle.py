@@ -118,15 +118,7 @@ class TestConcurrentSessionInit:
         mock_session.disconnect = AsyncMock()
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 nonlocal init_count
                 init_count += 1
 
@@ -318,20 +310,18 @@ class TestSessionConfigInvariants:
 
         # available_tools MUST be set (not omitted) - contract v1.2 fix
         # When no tools provided, empty list blocks SDK built-ins
-        assert "available_tools" in mock_client.last_config
-        assert mock_client.last_config["available_tools"] == []
+        assert mock_client.last_config["tools"]["available_tools"] == []
 
     @pytest.mark.asyncio
     async def test_session_config_does_not_forward_temperature(self) -> None:
         """The provider MUST NOT forward a sampling temperature to the SDK.
 
-        github-copilot-sdk v0.3.0 does not expose a temperature kwarg on
-        either Client.create_session or CopilotSession.send. The provider
-        carries no temperature plumbing of its own. This test pins that
-        invariant: a future edit that silently re-introduces a temperature
-        key into session_config (e.g., by passing through ChatRequest.
-        temperature, or by accepting a v0.4 SDK kwarg without an explicit
-        decision) will turn this assertion red.
+        The SDK does not expose a temperature option on session creation
+        or on send. The provider carries no temperature plumbing of its
+        own. This test pins that invariant: a future edit that silently
+        re-introduces a temperature key into session_config (e.g., by
+        passing through ChatRequest.temperature, or by accepting a new SDK
+        kwarg without an explicit decision) will turn this assertion red.
         """
         from amplifier_module_provider_github_copilot.sdk_adapter.client import (
             CopilotClientWrapper,
@@ -361,7 +351,7 @@ class TestSessionConfigInvariants:
         async with wrapper.session(model="gpt-4"):
             pass
 
-        assert mock_client.last_config["streaming"] is True
+        assert mock_client.last_config["events"]["streaming"] is True
 
     @pytest.mark.asyncio
     async def test_session_config_deny_hook_present(self) -> None:
@@ -380,13 +370,13 @@ class TestSessionConfigInvariants:
         async with wrapper.session(model="gpt-4"):
             pass
 
-        hooks = mock_client.last_config.get("hooks", {})
+        hooks = mock_client.last_config["hooks"]["handlers"]
         assert "on_pre_tool_use" in hooks
         assert callable(hooks["on_pre_tool_use"])
 
     @pytest.mark.asyncio
     async def test_session_config_permission_handler(self) -> None:
-        """on_permission_request always set.
+        """permissions.on_request always set.
 
         Contract: sdk-boundary:Config:MUST:3
         """
@@ -400,8 +390,7 @@ class TestSessionConfigInvariants:
         async with wrapper.session(model="gpt-4"):
             pass
 
-        assert "on_permission_request" in mock_client.last_config
-        assert callable(mock_client.last_config["on_permission_request"])
+        assert callable(mock_client.last_config["permissions"]["on_request"])
 
     @pytest.mark.asyncio
     async def test_session_config_system_message_replace(self) -> None:
@@ -562,15 +551,7 @@ class TestFailedStartCleanup:
         )
 
         class FailingCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 pass
 
             async def start(self) -> None:
@@ -938,15 +919,7 @@ class TestPrewarmSubprocess:
         mock_session.disconnect = AsyncMock()
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 init_timestamps.append(time.perf_counter())
 
             async def start(self) -> None:
@@ -1039,15 +1012,7 @@ class TestPrewarmSubprocess:
         mock_session.disconnect = AsyncMock()
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 nonlocal init_count
                 init_count += 1
 
@@ -1369,9 +1334,9 @@ class TestTokenFallbackSecurityExtended:
 
         err = str(exc_info.value)
         assert "CopilotClient unavailable" in err
-        # Pin the full GA floor phrase (with trailing period) so a regression to a
-        # pre-GA beta message like ">= 1.0.0b10." cannot satisfy this assertion.
-        assert "requires github-copilot-sdk >= 1.0.0." in err
+        # Pin the full floor phrase (with trailing period) so a pre-release
+        # floor cannot satisfy this assertion.
+        assert "requires microsoft-copilot-sdk >= 2.0.0." in err
         # The bare RuntimeError chain must survive translation as the cause.
         assert isinstance(exc_info.value.__cause__, RuntimeError)
 
@@ -1400,15 +1365,7 @@ class TestTokenFallbackSecurityExtended:
         mock_session.disconnect = AsyncMock()
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 pass
 
             async def start(self) -> None:
@@ -1479,15 +1436,7 @@ class TestCopilotPidTracking:
             pid = 12345
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 self._process = MockProcess()
 
             async def start(self) -> None:
@@ -1585,15 +1534,7 @@ class TestPublicPrewarmAPI:
         init_called = False
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 nonlocal init_called
                 init_called = True
 
@@ -1629,15 +1570,7 @@ class TestPublicPrewarmAPI:
         init_count = 0
 
         class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
+            def __init__(self, **kwargs: Any) -> None:
                 nonlocal init_count
                 init_count += 1
 
@@ -1785,333 +1718,15 @@ class TestSDKLogLevelEnvOverride:
 
 
 # ===========================================================================
-# Phase 3: ensure_executable() wiring + singleton lock type
+# Typed-error passthrough + singleton lock type
 # ===========================================================================
 
 
-class TestEnsureExecutableWiring:
-    """ensure_executable() must be called before CopilotClient.start() on Unix.
+class TestTypedErrorPassthrough:
+    """Typed amplifier-core errors raised during client init must not be re-translated.
 
-    Contract: sdk-boundary:BinaryResolution:MUST:6 — MUST set execute bits.
-    The uv package manager strips execute permissions; without this call,
-    the SDK subprocess silently fails on fresh installs.
+    Contract: sdk-boundary:BinaryResolution:MUST:10
     """
-
-    @pytest.mark.asyncio
-    async def test_ensure_executable_called_before_start_on_unix(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """ensure_executable called with binary path before CopilotClient.start().
-
-        # Contract: sdk-boundary:BinaryResolution:MUST:6
-        """
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
-            CopilotClientWrapper,
-        )
-
-        call_order: list[str] = []
-        binary_path = Path("/usr/local/bin/copilot")
-
-        def mock_locate_cli_binary() -> Path | None:
-            return binary_path
-
-        def mock_ensure_executable(path: Path) -> bool:
-            call_order.append(f"ensure_executable:{path}")
-            return True
-
-        class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
-                pass
-
-            async def start(self) -> None:
-                call_order.append("start")
-
-            async def create_session(self, **kwargs: Any) -> Any:
-                mock_sess = AsyncMock(spec=_MockSDKSession)
-                mock_sess.session_id = "exe-test"
-                mock_sess.disconnect = AsyncMock()
-                return mock_sess
-
-            async def stop(self) -> None:
-                pass
-
-        with (
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
-                MockCopilotClient,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.locate_cli_binary",
-                mock_locate_cli_binary,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.ensure_executable",
-                mock_ensure_executable,
-            ),
-        ):
-            wrapper = CopilotClientWrapper()
-            async with wrapper.session(model="gpt-4"):
-                pass
-
-        assert f"ensure_executable:{binary_path}" in call_order, (
-            "ensure_executable must be called before start()"
-        )
-        exe_idx = call_order.index(f"ensure_executable:{binary_path}")
-        start_idx = call_order.index("start")
-        assert exe_idx < start_idx, (
-            f"ensure_executable (pos {exe_idx}) must come before start() (pos {start_idx})"
-        )
-
-    @pytest.mark.asyncio
-    async def test_ensure_executable_failure_raises_before_start(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """When ensure_executable returns False (chmod silently no-oped on
-        NTFS-mounted /mnt/, FUSE, etc.), the wrapper MUST raise
-        ProviderUnavailableError before launching the subprocess.
-
-        Rationale: subprocess.exec() would surface an opaque OS EACCES error
-        two layers removed from the actual cause. The provider already knows
-        the cause one frame earlier — fail fast with a diagnostic message.
-
-        Contract: sdk-boundary:BinaryResolution:MUST:6
-        """
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from amplifier_core.llm_errors import ProviderUnavailableError
-
-        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
-            CopilotClientWrapper,
-        )
-
-        call_order: list[str] = []
-        binary_path = Path("/mnt/d/copilot-bundle/bin/copilot")
-
-        def mock_locate_cli_binary() -> Path | None:
-            return binary_path
-
-        def mock_ensure_executable(path: Path) -> bool:
-            # Simulate NTFS-on-WSL: chmod "succeeded" but didn't persist.
-            call_order.append(f"ensure_executable:{path}")
-            return False
-
-        class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
-                pass
-
-            async def start(self) -> None:
-                # MUST NOT be reached — we should raise before this.
-                call_order.append("start")
-
-            async def stop(self) -> None:
-                pass
-
-        with (
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
-                MockCopilotClient,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.locate_cli_binary",
-                mock_locate_cli_binary,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.ensure_executable",
-                mock_ensure_executable,
-            ),
-        ):
-            wrapper = CopilotClientWrapper()
-            with pytest.raises(ProviderUnavailableError) as exc_info:
-                async with wrapper.session(model="gpt-4"):
-                    pass
-
-        # Behavioral assertions — every one must turn red if the fix is reverted.
-        assert "start" not in call_order, (
-            "subprocess MUST NOT be launched when ensure_executable returned False; "
-            f"call_order={call_order}"
-        )
-        assert f"ensure_executable:{binary_path}" in call_order, (
-            "ensure_executable must still be invoked"
-        )
-        msg = str(exc_info.value)
-        assert "execute" in msg.lower() or "permission" in msg.lower(), (
-            f"error message must mention execute/permission cause; got: {msg!r}"
-        )
-        assert str(binary_path) in msg, (
-            f"error message must include binary path for diagnosability; got: {msg!r}"
-        )
-        assert exc_info.value.provider == "github-copilot", (
-            "ProviderUnavailableError must carry provider tag for routing"
-        )
-
-    @pytest.mark.asyncio
-    async def test_ensure_executable_failure_message_is_wsl_specific_on_wsl(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """On WSL, the error message MUST mention /mnt/ and DrvFs metadata —
-        the precise actionable cause for the most common trigger of this error.
-
-        Contract: sdk-boundary:BinaryResolution:MUST:6
-        """
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from amplifier_core.llm_errors import ProviderUnavailableError
-
-        from amplifier_module_provider_github_copilot._platform import PlatformInfo
-        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
-            CopilotClientWrapper,
-        )
-
-        binary_path = Path("/mnt/d/copilot-bundle/bin/copilot")
-        wsl_info = PlatformInfo(
-            name="Unix", is_windows=False, is_wsl=True, cli_binary_name="copilot"
-        )
-
-        class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
-                pass
-
-            async def start(self) -> None:
-                pass
-
-            async def stop(self) -> None:
-                pass
-
-        with (
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
-                MockCopilotClient,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.locate_cli_binary",
-                lambda: binary_path,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.ensure_executable",
-                lambda _p: False,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.get_platform_info",
-                lambda: wsl_info,
-            ),
-        ):
-            wrapper = CopilotClientWrapper()
-            with pytest.raises(ProviderUnavailableError) as exc_info:
-                async with wrapper.session(model="gpt-4"):
-                    pass
-
-        msg = str(exc_info.value)
-        assert "/mnt/" in msg, f"WSL message must mention /mnt/; got: {msg!r}"
-        assert "metadata" in msg.lower(), (
-            f"WSL message must mention DrvFs 'metadata' option; got: {msg!r}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_ensure_executable_failure_message_is_generic_on_non_wsl(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """On non-WSL Unix (macOS, native Linux, containers), the message MUST
-        NOT use WSL-specific jargon. It must point to network shares / volume
-        mounts / FUSE — the actual triggers in those environments.
-
-        Contract: sdk-boundary:BinaryResolution:MUST:6
-        """
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from amplifier_core.llm_errors import ProviderUnavailableError
-
-        from amplifier_module_provider_github_copilot._platform import PlatformInfo
-        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
-            CopilotClientWrapper,
-        )
-
-        binary_path = Path("/Users/dev/.local/copilot/bin/copilot")
-        macos_info = PlatformInfo(
-            name="Unix", is_windows=False, is_wsl=False, cli_binary_name="copilot"
-        )
-
-        class MockCopilotClient:
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
-                pass
-
-            async def start(self) -> None:
-                pass
-
-            async def stop(self) -> None:
-                pass
-
-        with (
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
-                MockCopilotClient,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.locate_cli_binary",
-                lambda: binary_path,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.ensure_executable",
-                lambda _p: False,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.get_platform_info",
-                lambda: macos_info,
-            ),
-        ):
-            wrapper = CopilotClientWrapper()
-            with pytest.raises(ProviderUnavailableError) as exc_info:
-                async with wrapper.session(model="gpt-4"):
-                    pass
-
-        msg = str(exc_info.value)
-        assert "/mnt/" not in msg, f"non-WSL message must NOT mention WSL /mnt/ paths; got: {msg!r}"
-        assert "DrvFs" not in msg, f"non-WSL message must NOT mention WSL DrvFs; got: {msg!r}"
-        # Must point to the actual non-WSL triggers.
-        assert any(term in msg for term in ("NFS", "SMB", "CIFS", "FUSE", "network", "volume")), (
-            f"non-WSL message must mention network shares / volume mounts / FUSE; got: {msg!r}"
-        )
 
     @pytest.mark.asyncio
     async def test_configuration_error_not_translated_to_unavailable(
@@ -2182,102 +1797,6 @@ class TestEnsureExecutableWiring:
             f"original fail-closed message must survive; got: {exc_info.value!s}"
         )
         assert exc_info.value.provider == "github-copilot"
-
-    @pytest.mark.asyncio
-    async def test_ensure_executable_failure_clears_owned_client_for_retry(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """When ensure_executable fails and we raise, the constructed-but-never-
-        started CopilotClient MUST be cleared so the NEXT call to session() /
-        list_models() retries initialization rather than returning a stale
-        unstarted client via the double-check locking.
-
-        Without this guard, the first request gets the diagnostic error, but
-        every subsequent request silently returns a never-started client and
-        fails opaquely deep inside create_session() — defeating the whole
-        purpose of the fail-fast diagnostic.
-
-        Contract: sdk-boundary:BinaryResolution:MUST:9
-        """
-        from pathlib import Path
-        from unittest.mock import patch
-
-        from amplifier_core.llm_errors import ProviderUnavailableError
-
-        from amplifier_module_provider_github_copilot.sdk_adapter.client import (
-            CopilotClientWrapper,
-        )
-
-        binary_path = Path("/mnt/d/copilot-bundle/bin/copilot")
-
-        class MockCopilotClient:
-            instances: list[Any] = []
-
-            def __init__(
-                self,
-                *,
-                base_directory: str,
-                github_token: str | None = None,
-                log_level: str = "info",
-                env: dict[str, str],
-                mode: str,
-            ) -> None:
-                MockCopilotClient.instances.append(self)
-                self.started = False
-
-            async def start(self) -> None:
-                self.started = True
-
-            async def stop(self) -> None:
-                pass
-
-        MockCopilotClient.instances = []
-
-        with (
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter._imports.CopilotClient",
-                MockCopilotClient,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.locate_cli_binary",
-                lambda: binary_path,
-            ),
-            patch(
-                "amplifier_module_provider_github_copilot.sdk_adapter.client.ensure_executable",
-                lambda _p: False,
-            ),
-        ):
-            wrapper = CopilotClientWrapper()
-
-            with pytest.raises(ProviderUnavailableError):
-                async with wrapper.session(model="gpt-4"):
-                    pass
-
-            # Critical invariant: _owned_client must be cleared. Otherwise the
-            # next call hits the double-check locking and returns a stale,
-            # never-started client.
-            assert wrapper._owned_client is None, (
-                f"_owned_client MUST be cleared after ensure_executable failure; "
-                f"got: {wrapper._owned_client!r}"
-            )
-
-            # Second attempt MUST raise diagnostic error (not silently return
-            # stale client). Confirms retry path works.
-            with pytest.raises(ProviderUnavailableError):
-                async with wrapper.session(model="gpt-4"):
-                    pass
-
-            # Two CopilotClient instances must have been constructed (one per
-            # retry), proving the lazy-init path was re-entered, not skipped.
-            assert len(MockCopilotClient.instances) == 2, (
-                f"second attempt must re-enter init; "
-                f"got {len(MockCopilotClient.instances)} construction(s)"
-            )
-            assert not any(c.started for c in MockCopilotClient.instances), (
-                "no CopilotClient should have been started"
-            )
-
 
 class TestSingletonLock:
     """The module-level singleton lock must be threading.Lock, not asyncio.Lock.

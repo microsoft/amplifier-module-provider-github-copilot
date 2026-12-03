@@ -34,7 +34,6 @@ class TestMountFailurePath:
     async def test_mount_raises_on_provider_init_failure(self) -> None:
         """mount() raises when GitHubCopilotProvider.__init__ fails.
 
-        Contract: sdk-boundary:BinaryResolution:MUST:8
         Contract: sdk-boundary.md - fail-fast on init failure
         P2 Fix: Raise instead of return None.
         """
@@ -142,14 +141,7 @@ class TestConcurrentSessionDenyHook:
 
         mock_client_instance.create_session = mock_create_session
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> Any:
+        def construct_client(**kwargs: Any) -> Any:
             return mock_client_instance
 
         with (
@@ -179,14 +171,14 @@ class TestConcurrentSessionDenyHook:
             for config in session_configs:
                 # Verify hooks dict exists with on_pre_tool_use
                 assert "hooks" in config, "Session config missing hooks"
-                assert "on_pre_tool_use" in config["hooks"], "Missing deny hook"
+                assert "on_pre_tool_use" in config["hooks"]["handlers"], "Missing deny hook"
                 # Verify the hook is actually callable
-                assert callable(config["hooks"]["on_pre_tool_use"])
+                assert callable(config["hooks"]["handlers"]["on_pre_tool_use"])
 
                 # Contract v1.2: available_tools MUST be set (not omitted)
                 # When no tools provided, available_tools=[] blocks SDK built-ins
-                assert "available_tools" in config, "available_tools must be set"
-                assert config["available_tools"] == [], "available_tools must be []"
+                assert "available_tools" in config["tools"], "available_tools must be set"
+                assert config["tools"]["available_tools"] == [], "available_tools must be []"
 
     @pytest.mark.asyncio
     async def test_deny_hook_returns_deny_result(self) -> None:
@@ -210,20 +202,13 @@ class TestConcurrentSessionDenyHook:
 
         async def mock_create_session(**config: Any) -> MagicMock:
             nonlocal captured_hook
-            if "hooks" in config and "on_pre_tool_use" in config["hooks"]:
-                captured_hook = config["hooks"]["on_pre_tool_use"]
+            if "hooks" in config and "on_pre_tool_use" in config["hooks"]["handlers"]:
+                captured_hook = config["hooks"]["handlers"]["on_pre_tool_use"]
             return mock_session
 
         mock_client_instance.create_session = mock_create_session
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> Any:
+        def construct_client(**kwargs: Any) -> Any:
             return mock_client_instance
 
         with (

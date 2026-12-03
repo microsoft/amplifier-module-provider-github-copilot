@@ -202,7 +202,7 @@ class TestSDKVersionCheck:
     """
 
     def test_old_sdk_version_raises_import_error(self) -> None:
-        """_check_sdk_version MUST raise ImportError for SDK < 1.0.0.
+        """_check_sdk_version MUST raise ImportError for SDK < 2.0.0.
 
         Contract: sdk-boundary:Membrane:MUST:5
         """
@@ -212,40 +212,30 @@ class TestSDKVersionCheck:
 
         for old_ver in (
             "0.1.0",
-            "0.1.28",
-            "0.0.1",
-            "0.1.99",
-            "0.2.0",
-            "0.2.1",
-            "0.2.99",
-            "0.3.0",
-            "0.3.1",
             "0.3.99",
             # PEP 440 pre-releases below the floor: the new parser preserves
             # ordering so these MUST still fail-closed via the floor (not via
             # InvalidVersion). Exercises the parser's pre-release ordering.
             "0.1.0rc1",
-            "0.2.0b1",
-            "0.3.0b1",
-            "1.0.0a1",
-            "1.0.0b9",
-            # Pre-GA betas/rcs are now below the support-policy floor (1.0.0).
             "1.0.0b10",
-            "1.0.0b11",
-            "1.0.0rc1",
+            "1.0.35",
+            "1.99.99",
+            "2.0.0a1",
+            "2.0.0rc1",
         ):
-            with pytest.raises(ImportError, match="github-copilot-sdk"):
+            with pytest.raises(ImportError, match="microsoft-copilot-sdk"):
                 _check_sdk_version(old_ver)
 
         # Correct versions — must NOT raise
-        for good_ver in ("1.0.0", "1.0.1", "1.0.99", "1.1.0", "2.0.0"):
+        for good_ver in ("2.0.0", "2.0.1", "2.0.6", "2.1.0", "3.0.0"):
             _check_sdk_version(good_ver)  # no exception
 
     def test_correct_sdk_version_installed(self) -> None:
-        """SDK installed in the test environment MUST be >= 1.0.0.
+        """SDK installed in the test environment MUST be >= 2.0.0.
 
         If this fails, the test environment has a stale SDK. Upgrade with:
-            pip install 'github-copilot-sdk==1.0.15'
+            pip uninstall github-copilot-sdk
+            pip install 'microsoft-copilot-sdk==2.0.6'
 
         SKIP_SDK_CHECK bypasses the SDK subprocess at runtime but never exempts
         the test environment from having the correct SDK package installed.
@@ -259,10 +249,10 @@ class TestSDKVersionCheck:
             _parse_sdk_version,  # type: ignore[reportPrivateUsage]
         )
 
-        version = importlib.metadata.version("github-copilot-sdk")
+        version = importlib.metadata.version("microsoft-copilot-sdk")
         assert _parse_sdk_version(version) >= _SDK_FLOOR, (
-            f"Test environment has SDK {version} which is < 1.0.0. "
-            "Install 'github-copilot-sdk==1.0.15' to run these tests."
+            f"Test environment has SDK {version} which is < 2.0.0. "
+            "Install 'microsoft-copilot-sdk==2.0.6' to run these tests."
         )
 
     def test_version_check_error_message_is_actionable(self) -> None:
@@ -280,8 +270,8 @@ class TestSDKVersionCheck:
 
         error_msg = str(exc_info.value)
         assert "0.1.28" in error_msg, "Error must include the installed version"
-        assert "1.0.15" in error_msg, "Error must state the required version"
-        assert "github-copilot-sdk" in error_msg, "Error must name the package"
+        assert "2.0.6" in error_msg, "Error must state the required version"
+        assert "microsoft-copilot-sdk" in error_msg, "Error must name the package"
         assert "amplifier provider install" in error_msg, (
             "Error must include the amplifier provider install command"
         )
@@ -306,19 +296,15 @@ class TestSDKVersionCheck:
             with pytest.raises(ImportError):
                 _check_sdk_version(weird_ver)
 
-        # "1.0.0b10" is a pre-GA beta below the support floor and MUST raise.
-        with pytest.raises(ImportError):
-            _check_sdk_version("1.0.0b10")
-
     def test_post_and_local_releases_above_floor_are_accepted(self) -> None:
-        """PEP 440 post/local/dev releases at or above GA (1.0.0) MUST be accepted.
+        """PEP 440 post/local/dev releases at or above 2.0.0 MUST be accepted.
 
         Regression guard for the prior bespoke-regex implementation which
         fail-closed on any of ``.postN``, ``+local``, and ``.devN`` even
         when the underlying release was >= the floor. ``packaging.Version``
-        orders these correctly so the floor check accepts them. Pre-GA
-        prereleases (``bN``, ``rc``) — including their post/local variants —
-        sort below ``1.0.0`` and MUST be rejected by the GA support floor.
+        orders these correctly so the floor check accepts them. Pre-releases
+        (``aN``, ``bN``, ``rc``) — including their post/local variants —
+        sort below ``2.0.0`` and MUST be rejected by the support floor.
 
         Contract: sdk-boundary:Membrane:MUST:5
         """
@@ -327,22 +313,19 @@ class TestSDKVersionCheck:
         )
 
         for accepted in (
-            "1.0.0",
-            "1.0.0.post1",
-            "1.0.0+local.build",
-            "1.0.1",
             "2.0.0",
+            "2.0.0.post1",
+            "2.0.0+local.build",
+            "2.0.1",
+            "3.0.0",
         ):
             _check_sdk_version(accepted)  # must not raise
 
-        # Pre-GA prereleases (and their post/local variants) sort below 1.0.0
-        # and MUST be rejected by the support-policy floor.
         for rejected in (
-            "1.0.0b10.post1",
-            "1.0.0b10+local",
-            "1.0.0b11",
-            "1.0.0rc1",
-            "1.0.0b9",
+            "2.0.0rc1.post1",
+            "2.0.0rc1+local",
+            "2.0.0b1",
+            "1.0.35",
         ):
             with pytest.raises(ImportError):
                 _check_sdk_version(rejected)

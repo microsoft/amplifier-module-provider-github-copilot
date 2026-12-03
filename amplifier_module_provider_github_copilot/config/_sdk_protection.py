@@ -39,7 +39,7 @@ class MinimalModeConfig:
     and is consolidated under MinimalMode now so all SDK-internal session
     capabilities live in one place. Each of the 9 kwargs has an empty-mode
     default helper at b10 `_mode.py:185-258` that fires ONLY when
-    `mode == "empty"`. Our adapter ships `mode="copilot-cli"`, so explicit pins
+    `mode == "empty"`. Our adapter ships `mode="coding-agent"`, so explicit pins
     ARE the wire shape — leaving any of these `None` lets the bundled CLI
     defaults apply.
     """
@@ -97,7 +97,7 @@ class MinimalModeConfig:
     # MUST:15 — Keep MCP OAuth token storage in RAM; no on-disk token residue
     # across the ephemeral session boundary. Mirrors MUST:13. The wire emit at
     # b10 `client.py:1863-1865` is INDEPENDENT of `mcp_servers` (MUST:3); under
-    # `mode="copilot-cli"` the helper `_mcp_oauth_token_storage_default`
+    # `mode="coding-agent"` the helper `_mcp_oauth_token_storage_default`
     # (b10 `_mode.py:251-258`) returns None, so without this pin the bundled-CLI
     # default applies.
     mcp_oauth_token_storage: Literal["persistent", "in-memory"] = "in-memory"
@@ -107,7 +107,7 @@ class MinimalModeConfig:
     # v1.0.2 as a new mode-gated create_session kwarg with empty-mode default
     # helper `_memory_default` (v1.0.2 `_mode.py:264-276`) that returns
     # `{"enabled": False}` ONLY when `mode == "empty"`. Our adapter ships
-    # `mode="copilot-cli"`, where the helper returns None and the bundled-CLI
+    # `mode="coding-agent"`, where the helper returns None and the bundled-CLI
     # default would otherwise apply — so this explicit pin IS the wire shape.
     # Value mirrors the SDK empty-mode default exactly (contract:
     # sdk-boundary:MinimalMode SDK-introspection closure).
@@ -117,7 +117,7 @@ class MinimalModeConfig:
     # orchestrates agents (complements MUST:5 `custom_agents=[]`). Mode-gated
     # create_session kwarg with empty-mode default helper
     # `_custom_agents_local_only_default` (v1.0.15 `_mode.py:254-259`) that
-    # returns True ONLY when `mode == "empty"`. Under `mode="copilot-cli"` the
+    # returns True ONLY when `mode == "empty"`. Under `mode="coding-agent"` the
     # helper returns None and the bundled-CLI default would otherwise apply.
     # The SDK emits the value in the create payload and, because it is non-None,
     # also applies it via one post-create `session.options.update` RPC
@@ -129,9 +129,16 @@ class MinimalModeConfig:
     # reproducible runtime surface. Mode-gated create_session kwarg with
     # empty-mode default helper `_enable_experimental_mode_default` (v1.0.15
     # `_mode.py:262-267`) that returns False ONLY when `mode == "empty"`; under
-    # `mode="copilot-cli"` the runtime decides when omitted. Value mirrors the
+    # `mode="coding-agent"` the runtime decides when omitted. Value mirrors the
     # SDK empty-mode default.
     enable_experimental_mode: bool = False
+
+    # MUST:20: Do not let the runtime load repository instruction files
+    # (AGENTS.md, CLAUDE.md, .github/copilot-instructions.md) into the prompt.
+    # SDK 2.0 sets this to True ONLY when `mode == "empty"`; under
+    # `mode="coding-agent"` the runtime default applies, so a request without a
+    # system message surfaced those files. Amplifier owns all instructions.
+    skip_custom_instructions: bool = True
 
 
 @dataclass(frozen=True)

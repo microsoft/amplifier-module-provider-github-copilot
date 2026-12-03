@@ -61,14 +61,7 @@ class TestFailedStartCleanup:
         mock_client_instance = MagicMock(spec=_MockSDKClient)
         mock_client_instance.start = AsyncMock(side_effect=RuntimeError("Start failed"))
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> MagicMock:
+        def construct_client(**kwargs: Any) -> MagicMock:
             return mock_client_instance
 
         with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}):
@@ -103,14 +96,7 @@ class TestFailedStartCleanup:
 
         call_count = 0
 
-        def create_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> MagicMock:
+        def create_client(**kwargs: Any) -> MagicMock:
             nonlocal call_count
             call_count += 1
             mock_client = MagicMock(spec=_MockSDKClient)
@@ -171,14 +157,7 @@ class TestFailedStartCleanup:
         mock_client_instance = MagicMock(spec=_MockSDKClient)
         mock_client_instance.start = AsyncMock(side_effect=RuntimeError("Connection refused"))
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> MagicMock:
+        def construct_client(**kwargs: Any) -> MagicMock:
             return mock_client_instance
 
         with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}):
@@ -226,14 +205,7 @@ class TestFailedStartCleanup:
 
         construct_count = 0
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> MagicMock:
+        def construct_client(**kwargs: Any) -> MagicMock:
             nonlocal construct_count
             construct_count += 1
             return mock_client_instance

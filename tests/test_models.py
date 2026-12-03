@@ -64,21 +64,21 @@ class MockModelCapabilities:
 class MockModelBillingTokenPricesLongContext:
     """Mock SDK ModelBillingTokenPricesLongContext.
 
-    ``context_max`` is the long-context-tier prompt budget (max_prompt_tokens).
+    ``max_prompt_tokens`` is the long-context-tier prompt budget.
     """
 
-    context_max: int | None = None
+    max_prompt_tokens: int | None = None
 
 
 @dataclass
 class MockModelBillingTokenPrices:
     """Mock SDK ModelBillingTokenPrices.
 
-    ``context_max`` is the default-tier prompt budget (max_prompt_tokens);
+    ``max_prompt_tokens`` is the default-tier prompt budget;
     ``long_context`` carries the long-tier prompt budget when the model is tiered.
     """
 
-    context_max: int | None = None
+    max_prompt_tokens: int | None = None
     long_context: MockModelBillingTokenPricesLongContext | None = None
 
 
@@ -139,13 +139,13 @@ def make_sdk_model_info(
         billing = MockModelBilling(token_prices=None)
     elif billing_context_max is not None or billing_long_context_max is not None:
         long_context = (
-            MockModelBillingTokenPricesLongContext(context_max=billing_long_context_max)
+            MockModelBillingTokenPricesLongContext(max_prompt_tokens=billing_long_context_max)
             if billing_long_context_max is not None
             else None
         )
         billing = MockModelBilling(
             token_prices=MockModelBillingTokenPrices(
-                context_max=billing_context_max,
+                max_prompt_tokens=billing_context_max,
                 long_context=long_context,
             )
         )
@@ -339,8 +339,8 @@ class TestBillingTierWindows:
     """sdk_model_to_copilot_model derives per-tier prompt budgets from billing.
 
     The SDK exposes prompt budgets (max_prompt_tokens) per tier on
-    ``billing.token_prices.context_max`` (default) and
-    ``billing.token_prices.long_context.context_max`` (long). These are the
+    ``billing.token_prices.max_prompt_tokens`` (default) and
+    ``billing.token_prices.long_context.max_prompt_tokens`` (long). These are the
     numbers compaction must use; ``context_window`` (the 1M display ceiling)
     is NOT a budget. Mirrors live SDK shapes for opus-4.8 / opus-4.5 / mai.
     """

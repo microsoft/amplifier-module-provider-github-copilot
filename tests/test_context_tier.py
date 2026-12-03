@@ -5,14 +5,11 @@ Contract: provider-protocol:complete:MUST:12
 Mirrors the reasoning_effort data path (MUST:11) but with a single difference:
 there is NO per-model capability descriptor for context tier, so validation is a
 static membership gate against the SDK literal allowlist only. The value is
-forwarded as the verbatim string, never the SDK ``ContextTier`` enum (which is a
-plain ``enum.Enum`` and is not JSON-serializable under the SDK's bare
-``json.dumps`` JSON-RPC sender).
+forwarded as the verbatim string under ``inference["context_tier"]``.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import typing
 from collections.abc import AsyncIterator
@@ -209,19 +206,6 @@ class TestSDKSourceShape:
         tier_args = typing.get_args(sdk_session.ContextTier)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownArgumentType]
         assert set(tier_args) == _CONTEXT_TIER_ALLOWLIST
 
-    def test_rpc_enum_is_not_json_serializable(self) -> None:
-        """Documents WHY the membrane forwards the verbatim string, not the SDK
-        enum: the rpc ContextTier is a plain Enum and the JSON-RPC sender uses a
-        bare json.dumps with no encoder, so forwarding the enum would raise."""
-        from copilot.generated.rpc import (
-            ContextTier,  # noqa: E501  # pyright: ignore[reportPrivateImportUsage]
-        )
-
-        with pytest.raises(TypeError):
-            json.dumps(ContextTier.LONG_CONTEXT)
-        # The string the provider actually forwards serializes cleanly.
-        assert json.dumps("long_context") == '"long_context"'
-
 
 # ----------------------------------------------------------------------------
 # client.session() membrane forwarding
@@ -264,11 +248,10 @@ class TestSessionForwardsContextTier:
             )
 
         kwargs = sdk_client.create_session.call_args.kwargs
-        forwarded = kwargs.get("context_tier")
+        forwarded = kwargs.get("inference", {}).get("context_tier")
         assert forwarded == tier_value, (
-            f"Expected context_tier={tier_value!r} on create_session, got kwargs={kwargs!r}"
+            f"Expected context_tier={tier_value!r} in inference, got kwargs={kwargs!r}"
         )
-        # Must be the verbatim string, never the SDK enum (non-serializable).
         assert isinstance(forwarded, str), (
             f"context_tier forwarded as {type(forwarded).__name__}, expected str"
         )
@@ -298,8 +281,8 @@ class TestSessionForwardsContextTier:
             pass
 
         kwargs = sdk_client.create_session.call_args.kwargs
-        assert "context_tier" not in kwargs, (
-            f"Expected context_tier kwarg absent, got: {kwargs.get('context_tier')!r}"
+        assert "context_tier" not in kwargs.get("inference", {}), (
+            f"Expected context_tier absent, got: {kwargs.get('inference')!r}"
         )
         assert fake_sdk_session.disconnect.await_count == 1
 

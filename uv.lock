@@ -27,7 +27,7 @@ name = "amplifier-module-provider-github-copilot"
 version = "2.8.0"
 source = { editable = "." }
 dependencies = [
-    { name = "github-copilot-sdk" },
+    { name = "microsoft-copilot-sdk" },
     { name = "packaging" },
     { name = "pyyaml" },
 ]
@@ -55,7 +55,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "amplifier-core", marker = "extra == 'dev'", specifier = ">=2.0.0" },
-    { name = "github-copilot-sdk", specifier = "==1.0.15" },
+    { name = "microsoft-copilot-sdk", specifier = "==2.0.6" },
     { name = "packaging", specifier = ">=20" },
     { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.350" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
@@ -221,19 +221,6 @@ toml = [
 ]
 
 [[package]]
-name = "github-copilot-sdk"
-version = "1.0.15"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "httpx" },
-    { name = "pydantic" },
-    { name = "python-dateutil" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/14/7e/e6e926b3219cb95a501ad87d038c0257cf636d238f81ea44da9ff3db68f2/github_copilot_sdk-1.0.15-py3-none-any.whl", hash = "sha256:419162ec98b4a818c1a0d617fea0dd08345c24c5f2d4c29f38091ebd1b33e630", size = 704307, upload-time = "2026-09-28T19:33:55.654Z" },
-]
-
-[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -286,6 +273,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/72/34/14ca021ce8e5dfedc35312d08ba8bf51fdd999c576889fc2c24cb97f4f10/iniconfig-2.3.0.tar.gz", hash = "sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730", size = 20503, upload-time = "2025-10-18T21:55:43.219Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", hash = "sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12", size = 7484, upload-time = "2025-10-18T21:55:41.639Z" },
+]
+
+[[package]]
+name = "microsoft-copilot-sdk"
+version = "2.0.6"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "python-dateutil" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/30/68/bfebdc16e6866ab4dcfb3ef896e0586fdc170ca66e5a2b4e503c14ff4686/microsoft_copilot_sdk-2.0.6-py3-none-any.whl", hash = "sha256:ca9b6fcdd34a65c03f5ba4d50b8375607243e4822f89fa781c726ca40992483f", size = 1332139, upload-time = "2026-12-02T13:03:18.772Z" },
 ]
 
 [[package]]

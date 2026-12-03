@@ -157,7 +157,6 @@ async def cold_inventory_boundary(
     monkeypatch.setattr(client_module, "CopilotClient", boundary.construct)
     monkeypatch.setattr(client_module, "_resolve_token", lambda: None)
     monkeypatch.setattr(client_module, "_resolve_sdk_log_level", lambda: "none")
-    monkeypatch.setattr(client_module, "locate_cli_binary", lambda: None)
 
     yield boundary
 

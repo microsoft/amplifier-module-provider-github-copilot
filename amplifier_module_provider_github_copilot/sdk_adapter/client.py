@@ -21,14 +21,12 @@ from typing import TYPE_CHECKING, Any
 from amplifier_core.llm_errors import ConfigurationError, ProviderUnavailableError
 
 from .._identity import PROVIDER_ID
-from .._permissions import ensure_executable
-from .._platform import get_platform_info, locate_cli_binary
 from ..config_loader import load_sdk_protection_config
 
 # Membrane re-export so tests can monkeypatch a FakeCopilotClient at this
 # module's namespace per filesystem-layout:Wiring:MUST:1 test anchor.
 # Contract: sdk-boundary:Membrane:MUST:1 — _imports.py remains the only SDK import site.
-from ._imports import CopilotClient
+from ._imports import CopilotClient, make_spawned_runtime
 
 # Domain modules are NOT imported at module level — importing CopilotClientWrapper
 # must not pull in error_translation or security_redaction as side effects.
@@ -78,35 +76,49 @@ def scrub_sdk_env(env: dict[str, str]) -> dict[str, str]:
 
 
 def _minimal_mode_session_config() -> dict[str, Any]:
-    """Build per-session minimal-mode config without leaking shared mutable state."""
+    """Build per-session minimal-mode config without leaking shared mutable state.
+
+    Keys follow the SDK 2.x grouped ``create_session`` shape. Every group is
+    returned in full so no mode-gated default can fill a value the provider
+    did not choose.
+    """
     minimal_mode = load_sdk_protection_config().minimal_mode
     return {
-        "infinite_sessions": {"enabled": minimal_mode.infinite_sessions_enabled},
         "enable_config_discovery": minimal_mode.enable_config_discovery,
-        "mcp_servers": dict(minimal_mode.mcp_servers),
-        "skill_directories": list(minimal_mode.skill_directories),
-        "custom_agents": list(minimal_mode.custom_agents),
-        "commands": list(minimal_mode.commands),
-        # MUST:7-15 — b10 defense-in-depth pins. See _sdk_protection.py for
-        # mode="copilot-cli" rationale (empty-mode default helpers do not fire).
-        "enable_session_store": minimal_mode.enable_session_store,
-        "enable_skills": minimal_mode.enable_skills,
-        "enable_file_hooks": minimal_mode.enable_file_hooks,
-        "enable_host_git_operations": minimal_mode.enable_host_git_operations,
-        "enable_on_demand_instruction_discovery": (
-            minimal_mode.enable_on_demand_instruction_discovery
-        ),
-        "skip_embedding_retrieval": minimal_mode.skip_embedding_retrieval,
-        "embedding_cache_storage": minimal_mode.embedding_cache_storage,
-        "enable_session_telemetry": minimal_mode.enable_session_telemetry,
-        "mcp_oauth_token_storage": minimal_mode.mcp_oauth_token_storage,
-        # MUST:16 — v1.0.2 mode-gated 'memory' kwarg; pinned off (mirrors the
-        # SDK empty-mode default {"enabled": False}).
-        "memory": dict(minimal_mode.memory),
-        # MUST:17-18: v1.0.15 mode-gated kwargs; pinned to the SDK empty-mode
-        # defaults (local-only custom agents, experimental mode off).
-        "custom_agents_local_only": minimal_mode.custom_agents_local_only,
-        "enable_experimental_mode": minimal_mode.enable_experimental_mode,
+        "mcp": {
+            "servers": dict(minimal_mode.mcp_servers),
+            "oauth_token_storage": minimal_mode.mcp_oauth_token_storage,
+        },
+        "skills": {
+            "directories": list(minimal_mode.skill_directories),
+            "enabled": minimal_mode.enable_skills,
+        },
+        "agents": {
+            "definitions": list(minimal_mode.custom_agents),
+            "local_discovery_only": minimal_mode.custom_agents_local_only,
+        },
+        "interaction": {"commands": list(minimal_mode.commands)},
+        # MUST:7-15 — defense-in-depth pins. See _sdk_protection.py for the
+        # mode="coding-agent" rationale (empty-mode default helpers do not fire).
+        "state": {
+            "infinite_sessions": {"enabled": minimal_mode.infinite_sessions_enabled},
+            "enable_cross_session_store": minimal_mode.enable_session_store,
+            "skip_embedding_retrieval": minimal_mode.skip_embedding_retrieval,
+            "embedding_cache_storage": minimal_mode.embedding_cache_storage,
+            # MUST:16 — mode-gated 'memory' option; pinned off (mirrors the
+            # SDK empty-mode default {"enabled": False}).
+            "memory": dict(minimal_mode.memory),
+        },
+        "hooks": {"enable_repository_hooks": minimal_mode.enable_file_hooks},
+        "git": {"enable_host_git_operations": minimal_mode.enable_host_git_operations},
+        "instructions": {
+            "on_demand_discovery": minimal_mode.enable_on_demand_instruction_discovery,
+            "skip_custom_instructions": minimal_mode.skip_custom_instructions,
+        },
+        "github": {"telemetry_enabled": minimal_mode.enable_session_telemetry},
+        # MUST:17-18 — pinned to the SDK empty-mode defaults (local-only custom
+        # agents above, experimental mode off).
+        "experiments": {"enable_experimental_mode": minimal_mode.enable_experimental_mode},
     }
 
 
@@ -421,9 +433,9 @@ class CopilotClientWrapper:
                 # Lifecycle:MUST:1/2 — materialize lazily before SDK launch.
                 ensure_paths_exist(resolved_paths)
                 copilot_home_str = str(resolved_paths.provider_home)
-                # Wiring:MUST:5 — env= is REPLACE in b10 (client.py:3182-3185);
-                # the SDK injects COPILOT_HOME from base_directory afterwards
-                # (client.py:3199), so scrub the ambient values now.
+                # Wiring:MUST:5 — runtime env is REPLACE; the SDK injects
+                # COPILOT_HOME from base_directory afterwards, so scrub the
+                # ambient values now.
                 scrubbed_env = scrub_sdk_env(dict(os.environ))
 
                 if sdk_client_cls is None:
@@ -440,63 +452,29 @@ class CopilotClientWrapper:
                         )
                     raise RuntimeError(
                         "CopilotClient unavailable. "
-                        "Production code requires github-copilot-sdk >= 1.0.0."
+                        "Production code requires microsoft-copilot-sdk >= 2.0.0."
                     )
 
                 # Wiring:MUST:1/2 — both branches pass base_directory; only the
-                # token branch passes github_token. mode is passed explicitly per
-                # filesystem-layout:Wiring:MUST:1 rather than relying on the SDK
-                # default, so a future SDK default change cannot silently flip us
-                # off copilot-cli.
+                # token branch passes github.token. mode and runtime are passed
+                # explicitly per filesystem-layout:Wiring:MUST:1 rather than
+                # relying on SDK defaults: the SDK default runtime is in-process,
+                # which would bypass the env scrub and the child-process PID, so
+                # a spawned stdio runtime is always requested.
                 # Contract: sdk-boundary:SDKSurface:MUST:8 (keyword-only).
                 client_kwargs: dict[str, Any] = {
-                    "base_directory": copilot_home_str,
-                    "env": scrubbed_env,
-                    "log_level": log_level,
-                    "mode": "copilot-cli",
+                    "mode": "coding-agent",
+                    "runtime": make_spawned_runtime(scrubbed_env, copilot_home_str),
+                    "observability": {"log_level": log_level},
                 }
                 if token:
-                    client_kwargs["github_token"] = token
+                    client_kwargs["github"] = {"token": token}
                 # Keep the candidate private until start() installs the SDK RPC.
                 # Concurrent callers must wait on _client_lock, not use a client
                 # whose subprocess/transport is still starting.
                 candidate = sdk_client_cls(**client_kwargs)
 
                 logger.debug("[CLIENT] CopilotClient created for %s", caller)
-
-                # sdk-boundary:BinaryResolution:MUST:6 — repair execute bits before start
-                # uv strips execute permissions from bundled binaries; repair here.
-                # No-op on Windows; safe to call if binary not found.
-                binary_path = locate_cli_binary()
-                if binary_path and not ensure_executable(binary_path):
-                    # Fail fast with diagnostic context. Without this, start()
-                    # would surface an opaque OS EACCES error two layers
-                    # removed from the actual cause. ensure_executable detects
-                    # silent chmod no-ops via post-chmod stat() verification.
-                    platform_info = get_platform_info()
-                    if platform_info.is_wsl:
-                        hint = (
-                            "This typically occurs on Windows-mounted paths under "
-                            "/mnt/<drive>/ when the DrvFs 'metadata' option is not "
-                            "enabled. Move the SDK install to a native Linux filesystem "
-                            "(e.g. ~/.local/...) or remount with 'metadata' enabled."
-                        )
-                    else:
-                        # Windows is filtered upstream: ensure_executable() returns
-                        # True without attempting chmod on Windows (see
-                        # sdk_adapter.platform), so this branch only fires on
-                        # POSIX systems where the chmod silently no-op'd.
-                        hint = (
-                            "This can occur on network shares (NFS, SMB, CIFS), "
-                            "container volume mounts, or some FUSE drivers that "
-                            "accept chmod() but do not persist POSIX mode bits. "
-                            "Move the SDK install to a local filesystem with full "
-                            "POSIX permission support."
-                        )
-                    raise ProviderUnavailableError(
-                        f"Cannot set execute permission on Copilot binary at {binary_path}. {hint}",
-                        provider=PROVIDER_ID,
-                    )
 
                 # A failed or cancelled start can already own a subprocess.
                 # Finish bounded cleanup before allowing a waiting caller to retry.
@@ -537,7 +515,6 @@ class CopilotClientWrapper:
             except (ProviderUnavailableError, ConfigurationError):
                 # Preserve typed amplifier-core semantics so the orchestrator can
                 # distinguish "misconfigured" from "unavailable" for routing/retry.
-                # ProviderUnavailableError: ensure_executable failure (above).
                 # ConfigurationError: test-mode CopilotClient substitution + token.
                 raise
             except Exception as e:
@@ -589,7 +566,7 @@ class CopilotClientWrapper:
                    Contract: sdk-boundary:ToolForwarding:MUST:1
             max_tokens: Optional per-session output token cap. When provided
                         (not None), forwarded to SDK as
-                        ``model_capabilities=ModelCapabilitiesOverride(...)``.
+                        ``inference={"capabilities": ModelCapabilitiesOverride(...)}``.
                         Contract: provider-protocol:complete:MUST:10
             reasoning_effort: Optional reasoning-effort level forwarded to the
                         SDK when the model supports it.
@@ -618,22 +595,20 @@ class CopilotClientWrapper:
         # to handle name conflicts if an Amplifier tool shares a name with a built-in.
         if model:
             session_config["model"] = model
-        if system_message:
-            # Use replace mode to ensure Amplifier bundle persona takes precedence.
-            # The SDK's default "GitHub Copilot CLI" prompt interferes with bundle instructions.
-            # Replace mode gives full control over agent identity.
-            session_config["system_message"] = {"mode": "replace", "content": system_message}
+        # Contract: sdk-boundary:Config:MUST:2
+        # Always replace. Without a system message the SDK falls back to its own
+        # Copilot CLI agent prompt (persona, tool list, host cwd). Empty content is honored.
+        session_config["system_message"] = {"mode": "replace", "content": system_message or ""}
         if tools:
             from .types import convert_tools_for_sdk
 
             sdk_tools = convert_tools_for_sdk(tools)
-            session_config["tools"] = sdk_tools
 
             # ALLOWLIST: Only Amplifier tools visible to model
             # SDK built-ins (list_agents, bash, edit, etc.) are blocked because
             # they're not in the allowlist. This is Layer 1 of defense-in-depth.
             tool_names = [t.name for t in sdk_tools]
-            session_config["available_tools"] = tool_names
+            session_config["tools"] = {"definitions": sdk_tools, "available_tools": tool_names}
 
             logger.debug("[CLIENT] Forwarding %d tool(s) to SDK session", len(tools))
             logger.debug("[CLIENT] available_tools ALLOWLIST set: %s", tool_names)
@@ -645,29 +620,31 @@ class CopilotClientWrapper:
             # When no Amplifier tools are provided, set available_tools=[] to prevent
             # SDK built-ins (list_agents, bash, edit) from appearing to the model.
             # This is safe because there are no Amplifier tools to accidentally disable.
-            session_config["available_tools"] = []
+            session_config["tools"] = {"available_tools": []}
             logger.debug("[CLIENT] No tools provided, available_tools=[] blocks SDK built-ins")
         # Streaming MUST always be enabled for event-based tool capture
-        session_config["streaming"] = True
-        # SDK v0.3.0: on_permission_request belongs on create_session, not the
-        # client constructor. Contract: deny-destroy:PermissionRequest:MUST:1
-        session_config["on_permission_request"] = deny_permission_request
-
-        # Pass deny hook via session config 'hooks' key (correct SDK API).
-        # The SDK does NOT have a register_pre_tool_use_hook() method.
-        # Hooks are passed via session config at creation time.
-        # Contract: deny-destroy:DenyHook:MUST:1
-        session_config["hooks"] = _make_deny_hook_config()
-        logger.debug("[CLIENT] Deny hook configured via session_config['hooks']")
+        session_config["events"] = {"streaming": True}
+        # The SDK leaves permission requests pending when no handler is given,
+        # so a deny handler is always passed.
+        # Contract: deny-destroy:PermissionRequest:MUST:1
+        session_config["permissions"] = {"on_request": deny_permission_request}
 
         # Contract: sdk-boundary:MinimalMode:MUST:1-6
         # Disable SDK features Amplifier handles. Evidence: 57% wall-clock improvement.
         session_config.update(_minimal_mode_session_config())
 
+        # Pass the deny hook through the session config 'hooks' group, beside the
+        # minimal-mode repository-hooks pin. The SDK has no hook registration method.
+        # Contract: deny-destroy:DenyHook:MUST:1
+        session_config["hooks"]["handlers"] = _make_deny_hook_config()
+        logger.debug("[CLIENT] Deny hook configured via session_config['hooks']")
+
+        inference: dict[str, Any] = {}
+
         # Contract: provider-protocol:complete:MUST:10
         # Forward kernel ChatRequest.max_output_tokens (mapped onto the internal
         # CompletionRequest.max_tokens by request_adapter.convert_chat_request)
-        # as a per-session output token cap via SDK v0.3.0's
+        # as a per-session output token cap via the SDK's
         # ModelCapabilitiesOverride. The provider creates an ephemeral session
         # per call (deny-destroy contract), so a per-session cap is effectively
         # per-call. SDK types are looked up via the _imports membrane at call
@@ -675,23 +652,23 @@ class CopilotClientWrapper:
         if max_tokens is not None:
             from . import _imports
 
-            session_config["model_capabilities"] = _imports.ModelCapabilitiesOverride(
-                limits=_imports.ModelLimitsOverride(max_output_tokens=max_tokens),
+            inference["capabilities"] = _imports.ModelCapabilitiesOverride(
+                limits=_imports.ModelCapabilitiesOverrideLimits(max_output_tokens=max_tokens),
             )
             logger.debug(
-                "[CLIENT] Forwarding max_tokens=%d via model_capabilities",
+                "[CLIENT] Forwarding max_tokens=%d via inference capabilities",
                 max_tokens,
             )
 
         # Contract: provider-protocol:complete:MUST:11. Membrane passthrough:
         # the value has already been shape-gated by validate_reasoning_effort()
         # in the provider (including the advertised-widening path, which now
-        # re-checks the safe-token shape). We forward verbatim; SDK Literal
+        # re-checks the safe-token shape). We forward verbatim; a runtime
         # rejection is translated by errors.yaml:P4 (Layer-2 backstop). The
         # debug log is redacted defensively so no unexpected value can leak
         # through the forward path.
         if reasoning_effort is not None:
-            session_config["reasoning_effort"] = reasoning_effort
+            inference["reasoning_effort"] = reasoning_effort
             logger.debug(
                 *self._get_safe_log()(
                     "[CLIENT] Forwarding reasoning_effort=%s to SDK session",
@@ -701,21 +678,20 @@ class CopilotClientWrapper:
 
         # Contract: provider-protocol:complete:MUST:12. Membrane passthrough:
         # the value has already been gated by validate_context_tier() in the
-        # provider; forward the verbatim STRING. The SDK ContextTier enum is a
-        # plain enum.Enum and is not JSON-serializable by the SDK's bare
-        # json.dumps JSON-RPC sender, so the string form is mandatory — never
-        # construct or forward the enum here.
+        # provider and is forwarded verbatim as a string.
         if context_tier is not None:
-            session_config["context_tier"] = context_tier
+            inference["context_tier"] = context_tier
             logger.debug(
                 "[CLIENT] Forwarding context_tier=%r to SDK session",
                 context_tier,
             )
 
+        if inference:
+            session_config["inference"] = inference
+
         sdk_session = None
         try:
             logger.debug("[CLIENT] Creating session with model=%r", model)
-            # SDK v0.3.0: create_session accepts kwargs; unpack the config dict
             sdk_session = await client.create_session(**session_config)  # type: ignore[union-attr]
             logger.debug("[CLIENT] Session created: %s", getattr(sdk_session, "session_id", "?"))
         except Exception as e:
@@ -841,14 +817,14 @@ class CopilotClientWrapper:
         """Fetch available models from SDK backend.
 
         Contract: sdk-boundary:Models:MUST:1
-        - SDK typed rpc.models.list() retains the advertised output limit
-        - Cache one successful typed RPC per wrapper, as CopilotClient.list_models()
-          does for its parsed (but incomplete) response
+        - Use the typed rpc.models.list() call and cache one successful result per
+          wrapper (CopilotClient.list_models() returns the same limits since SDK
+          1.0.29, but memoizes internally)
 
         Args:
             force_refresh: Strict inventory probe. Always issue a typed RPC and
                 leave the legacy cache untouched (both on success and failure).
-                Do not use CopilotClient.list_models(), which memoizes internally.
+                CopilotClient.list_models() cannot serve this: it memoizes.
 
         Returns:
             List of SDK typed Model objects (translation to domain types

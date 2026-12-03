@@ -10,12 +10,8 @@ Domain types:
 - SessionConfig: Configuration for SDK session creation (domain wrapper)
 - SDKSession: Opaque session type alias
 - SessionHandle: Façade wrapping SDK session (P2-11 membrane boundary)
-
-SDK Utilities (re-exported via membrane):
-- get_copilot_spec_origin: Locate SDK package without importing it
 """
 
-from ._spec_utils import get_copilot_spec_origin
 from .client import AUTH_ENV_VARS, CopilotClientWrapper
 from .event_helpers import (
     extract_event_type,
@@ -68,7 +64,6 @@ __all__ = [
     "extract_usage_data",  # Usage data extraction
     "ToolCaptureHandler",  # Extracted tool capture handler
     "normalize_tool_request",  # Tool request normalization
-    "get_copilot_spec_origin",  # SDK utility: find SDK package path
     "extract_attachments_from_chat_request",  # Request attachment extraction
     "convert_image_block_to_blob_attachment",
     "CopilotModelInfo",  # Domain type: SDK model → domain model

@@ -167,7 +167,7 @@ class TestConvertChatRequestMaxOutputTokens:
 
 class TestSessionForwardsMaxTokens:
     """client.session() must forward max_tokens to SDK create_session as
-    model_capabilities=ModelCapabilitiesOverride(limits=ModelLimitsOverride(...)).
+    inference={"capabilities": ModelCapabilitiesOverride(limits=...)}.
 
     Contract: provider-protocol:complete:MUST:10
     """
@@ -193,7 +193,7 @@ class TestSessionForwardsMaxTokens:
         class FakeCapabilitiesOverride:
             limits: FakeLimitsOverride | None = None
 
-        monkeypatch.setattr(_imports, "ModelLimitsOverride", FakeLimitsOverride)
+        monkeypatch.setattr(_imports, "ModelCapabilitiesOverrideLimits", FakeLimitsOverride)
         monkeypatch.setattr(_imports, "ModelCapabilitiesOverride", FakeCapabilitiesOverride)
         return FakeCapabilitiesOverride, FakeLimitsOverride
 
@@ -226,7 +226,7 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        caps = kwargs.get("model_capabilities")
+        caps = kwargs.get("inference", {}).get("capabilities")
         assert isinstance(caps, FakeCapabilitiesOverride), (
             f"Expected ModelCapabilitiesOverride, got {type(caps).__name__}: {caps!r}"
         )
@@ -237,20 +237,22 @@ class TestSessionForwardsMaxTokens:
     async def test_session_forwards_max_tokens_with_real_sdk_capability_types(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Pin the max_tokens forward path against the REAL SDK 1.0.15 shapes.
+        """Pin the max_tokens forward path against the REAL SDK shapes.
 
         The sibling test above uses stand-in dataclasses, which would silently
         keep passing if the SDK renamed/removed ``max_output_tokens`` or changed
         ``ModelCapabilitiesOverride(limits=...)``. This test binds the ACTUAL
-        ``copilot.ModelCapabilitiesOverride`` / ``copilot.ModelLimitsOverride``
+        ``copilot.ModelCapabilitiesOverride`` / ``copilot.rpc.ModelCapabilitiesOverrideLimits``
         through the ``_imports`` membrane (conftest sets SKIP_SDK_CHECK=1, which
         nulls them) and asserts ``client.session(max_tokens=...)`` constructs the
         real override object. A future SDK signature change makes
-        ``ModelLimitsOverride(max_output_tokens=...)`` raise ``TypeError`` here,
+        ``ModelCapabilitiesOverrideLimits(max_output_tokens=...)`` raise ``TypeError`` here,
         failing the upgrade loudly in CI rather than only in a manual live run.
 
         Contract: provider-protocol:complete:MUST:10
         """
+        from copilot.rpc import ModelCapabilitiesOverrideLimits
+
         from tests._sdk_version_gate import require_sdk
 
         copilot = require_sdk()
@@ -260,7 +262,9 @@ class TestSessionForwardsMaxTokens:
             CopilotClientWrapper,
         )
 
-        monkeypatch.setattr(_imports, "ModelLimitsOverride", copilot.ModelLimitsOverride)
+        monkeypatch.setattr(
+            _imports, "ModelCapabilitiesOverrideLimits", ModelCapabilitiesOverrideLimits
+        )
         monkeypatch.setattr(
             _imports, "ModelCapabilitiesOverride", copilot.ModelCapabilitiesOverride
         )
@@ -283,12 +287,12 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        caps = kwargs.get("model_capabilities")
+        caps = kwargs.get("inference", {}).get("capabilities")
         assert isinstance(caps, copilot.ModelCapabilitiesOverride), (
             f"Expected real copilot.ModelCapabilitiesOverride, got "
             f"{type(caps).__name__}: {caps!r}"
         )
-        assert isinstance(caps.limits, copilot.ModelLimitsOverride)
+        assert isinstance(caps.limits, ModelCapabilitiesOverrideLimits)
         assert caps.limits.max_output_tokens == 512
 
     @pytest.mark.asyncio
@@ -317,9 +321,9 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        assert "model_capabilities" not in kwargs, (
-            f"Expected no model_capabilities kwarg when max_tokens=None, "
-            f"got: {kwargs.get('model_capabilities')!r}"
+        assert "capabilities" not in kwargs.get("inference", {}), (
+            f"Expected no capabilities override when max_tokens=None, "
+            f"got: {kwargs.get('inference')!r}"
         )
 
 

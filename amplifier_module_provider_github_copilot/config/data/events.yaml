@@ -1,6 +1,6 @@
 # Event Bridge Classification
 # Contract: contracts/event-vocabulary.md
-# SDK Reference: github-copilot-sdk SessionEventType enum
+# SDK Reference: microsoft-copilot-sdk SessionEventType enum
 version: "1.0"
 
 # Content event types for TTFT (time to first token) tracking
@@ -102,7 +102,7 @@ event_classifications:
     - commands.changed  # plural variant; not matched by `command.*` wildcard
     - capabilities.changed  # CLI host capability changes
     # SDK 0.3.0 enum members (verified via meta-test against
-    # copilot.generated.session_events.SessionEventType). Classified DROP:
+    # copilot.session_events.SessionEventType). Classified DROP:
     # provider's surface is single-completion + tool-call deltas; lifecycle,
     # MCP, sampling, and auto-mode notifications carry no domain value.
     - auto_mode_switch.requested
@@ -328,7 +328,64 @@ event_classifications:
     - workflow.run_started
     - workflow.run_updated
     - workflow.run_settled
-
+    # SDK v1.0.35 — 17 new SessionEventType enum members since v1.0.15. All
+    # DROP: none carries a kernel domain mapping (single-completion + tool-call
+    # + usage + error + content-deltas).
+    #   ide.connection_changed / ide.selection_changed /
+    #     ide.add_file_reference / ide.elicitation_complete: live IDE
+    #     integration state; Amplifier hosts no IDE surface.
+    #   session.journal_link: replay-journal archive link; the provider uses
+    #     ephemeral per-complete() sessions and never replays history.
+    #   session.autopilot_stopped: Autopilot request-stop marker; the provider
+    #     never drives Autopilot. Not a session-wide idle signal.
+    #   session.quota_observation: provider quota telemetry, distinct from the
+    #     per-call usage that rides assistant.usage -> USAGE_UPDATE.
+    #   model.call_final_result: telemetry for one logical model operation;
+    #     sibling of model.call_start / model.call_finished (DROP above).
+    #   tool.shell_output: live shell output chunks. The SDK executes no tools
+    #     under deny-destroy, so there is nothing to surface.
+    #   instruction.update: developer-instruction updates; Amplifier owns the
+    #     system prompt, so SDK-side instruction events carry no domain value.
+    #   mcp.oauth_recovery_completed: MCP OAuth recovery outcome; sibling of
+    #     mcp.oauth_required / mcp.oauth_completed (DROP above).
+    #   auto_mode_recovery_consent.requested / .completed /
+    #     auto_mode_recovery.outcome: Auto-mode recovery consent flow; siblings
+    #     of auto_mode_switch.*. The provider selects models explicitly.
+    #   session.managed_plugin_progress: organization-plugin preparation
+    #     progress; no UI host.
+    #   human_response.recorded: durable record of a typed answer to a
+    #     runtime-owned question or plan review; the provider denies every
+    #     permission and elicitation request.
+    #   session.mcp_server_tools_loaded: MCP server lifecycle; sibling of
+    #     session.mcp_server_status_changed (DROP above). mcp_servers={}
+    #     (MinimalMode:MUST:3).
+    - ide.connection_changed
+    - ide.selection_changed
+    - ide.add_file_reference
+    - ide.elicitation_complete
+    - session.journal_link
+    - session.autopilot_stopped
+    - session.quota_observation
+    - model.call_final_result
+    - tool.shell_output
+    - instruction.update
+    - mcp.oauth_recovery_completed
+    - auto_mode_recovery_consent.requested
+    - auto_mode_recovery_consent.completed
+    - auto_mode_recovery.outcome
+    - session.managed_plugin_progress
+    - human_response.recorded
+    - session.mcp_server_tools_loaded
+    # SDK v2.0.6 — 3 new SessionEventType enum members since v1.0.35. All DROP.
+    #   session.sandbox_state_changed: process-sandbox state transition; sibling
+    #     of sandbox.decision (DROP above). The SDK executes no tools under
+    #     deny-destroy.
+    #   session.feedback_nudge: interactive feedback prompt; no UI host.
+    #   session.sensitivity_label_observation: sensitivity-label telemetry on
+    #     session content; no domain value.
+    - session.sandbox_state_changed
+    - session.feedback_nudge
+    - session.sensitivity_label_observation
 finish_reason_map:
   # Values MUST be lowercase to match amplifier-core proto:
   #   "stop", "tool_calls", "length", "content_filter"

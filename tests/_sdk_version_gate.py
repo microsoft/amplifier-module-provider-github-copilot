@@ -1,11 +1,11 @@
 """SDK dist-version gate for tests.
 
-Policy: FAIL (never skip) if ``github-copilot-sdk`` dist version != pinned
+Policy: FAIL (never skip) if ``microsoft-copilot-sdk`` dist version != pinned
 version. Uses ``importlib.metadata.version()`` — not ``copilot.__version__``,
 which is hardcoded in the SDK source and does not reflect the installed dist
 version.
 
-The pinned version is parsed from the ``github-copilot-sdk==<version>`` entry
+The pinned version is parsed from the ``microsoft-copilot-sdk==<version>`` entry
 in ``pyproject.toml`` — the single tracked source of truth for the SDK pin.
 """
 
@@ -19,14 +19,14 @@ from typing import Any
 
 import pytest
 
-_SDK_DIST = "github-copilot-sdk"
+_SDK_DIST = "microsoft-copilot-sdk"
 
 
 def _pinned_version() -> str:
     """Return the SDK version pinned by ``pyproject.toml``.
 
     Parses the ``[project].dependencies`` array for an exact-pin entry of
-    the form ``github-copilot-sdk==<version>``. Raises ``RuntimeError`` if
+    the form ``microsoft-copilot-sdk==<version>``. Raises ``RuntimeError`` if
     the dependency is missing or not exact-pinned, because a floating pin
     would defeat the purpose of this gate.
     """
@@ -47,17 +47,17 @@ def require_sdk() -> Any:
     """Fail (never skip) if SDK is missing or wrong dist version. Return the module.
 
     Policy: tests run and FAIL on version mismatch; see test_live_smoke.py:43-46.
-    The required version is read from the ``github-copilot-sdk`` entry in
+    The required version is read from the ``microsoft-copilot-sdk`` entry in
     ``pyproject.toml`` — the tracked source of truth for the SDK pin.
     """
     import copilot  # ImportError propagates as test error if SDK not installed
 
-    dist_version = _dist_version_lookup("github-copilot-sdk")
+    dist_version = _dist_version_lookup(_SDK_DIST)
     required = _pinned_version()
     if dist_version != required:
         pytest.fail(
-            f"github-copilot-sdk dist version {dist_version!r} != required {required!r}. "
-            f"Install the pinned SDK: pip install 'github-copilot-sdk=={required}'"
+            f"{_SDK_DIST} dist version {dist_version!r} != required {required!r}. "
+            f"Install the pinned SDK: pip install '{_SDK_DIST}=={required}'"
         )
 
     # Runtime capability probe: a version string alone can mismatch the
@@ -72,6 +72,6 @@ def require_sdk() -> Any:
             "copilot._mode._memory_default is missing: the installed SDK lacks "
             "the v1.0.2 mode-gated 'memory' capability that MinimalMode MUST:16 "
             "pins, so the memory pin would be a silent no-op. "
-            f"Install the pinned SDK: pip install 'github-copilot-sdk=={required}'"
+            f"Install the pinned SDK: pip install '{_SDK_DIST}=={required}'"
         )
     return copilot

@@ -8,8 +8,7 @@ GitHub Copilot provider for [Amplifier](https://github.com/microsoft/amplifier).
 amplifier_module_provider_github_copilot/
 ├── __init__.py           # Entry point: mount(), get_info()
 ├── _compat.py            # Compatibility layer: ConfigurationError fallback
-├── _permissions.py       # Permission constants for SDK hooks
-├── _platform.py          # Platform detection utilities
+├── _platform.py          # Test-runner detection helper
 ├── provider.py           # Provider class: list_models(), complete()
 ├── event_router.py       # SDK event routing (extracted from provider.py)
 ├── streaming.py          # SDK event → domain event translation
@@ -32,7 +31,6 @@ amplifier_module_provider_github_copilot/
 └── sdk_adapter/          # SDK isolation layer (THE MEMBRANE)
     ├── __init__.py       # Public API exports (membrane boundary)
     ├── _imports.py       # SDK imports quarantine (ONLY SDK imports here)
-    ├── _spec_utils.py    # SDK-independent spec utilities
     ├── client.py         # Session lifecycle (create, send, close)
     ├── types.py          # Domain types for boundary crossing
     ├── extract.py        # SDK event → domain type extraction
@@ -45,7 +43,7 @@ amplifier_module_provider_github_copilot/
 
 ### SDK Isolation
 
-All `github-copilot-sdk` imports are quarantined in `sdk_adapter/_imports.py`. Domain code never imports SDK types directly. This isolates the codebase from SDK version changes.
+All `microsoft-copilot-sdk` imports are quarantined in `sdk_adapter/_imports.py`. Domain code never imports SDK types directly. This isolates the codebase from SDK version changes.
 
 ### SDK Client Singleton
 

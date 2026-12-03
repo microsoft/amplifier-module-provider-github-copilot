@@ -405,9 +405,13 @@ def _sdk_override_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests._sdk_version_gate import require_sdk
 
     sdk = require_sdk()
+    from copilot.rpc import ModelCapabilitiesOverrideLimits
+
     from amplifier_module_provider_github_copilot.sdk_adapter import _imports
 
-    monkeypatch.setattr(_imports, "ModelLimitsOverride", sdk.ModelLimitsOverride)
+    monkeypatch.setattr(
+        _imports, "ModelCapabilitiesOverrideLimits", ModelCapabilitiesOverrideLimits
+    )
     monkeypatch.setattr(_imports, "ModelCapabilitiesOverride", sdk.ModelCapabilitiesOverride)
 
 
@@ -650,7 +654,7 @@ class _WirePeer:
             )
 
             def deliver() -> None:
-                factory = import_module("copilot.generated.session_events").session_event_from_dict
+                factory = import_module("copilot.session_events").session_event_from_dict
                 for index, (event_type, event_data) in enumerate([
                     (kind, data), ("session.idle", {}),
                 ]):
@@ -686,9 +690,11 @@ def _real_sdk_provider(
         # This fixture exercises SDK serialization, not a runtime process.
         # An explicit, NEVER STARTED executable avoids default runtime download
         # during construction on fresh pip-only installs without a CLI cache.
-        connection=sdk_module.RuntimeConnection.for_stdio(path=sys.executable),
-        env={},
-        mode="empty", base_directory=str(path), github_token="fixture", use_logged_in_user=False,
+        mode="empty",
+        runtime=sdk_module.RuntimeConnection.for_spawned_stdio(
+            path=sys.executable, env={}, base_directory=str(path),
+        ),
+        github={"token": "fixture"},
     )
     peer = _WirePeer(sdk, texts, error)
     sdk._client = peer

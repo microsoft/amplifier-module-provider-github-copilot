@@ -193,7 +193,9 @@ class TestRetryWithEventualSuccess:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt_count
                 attempt_count += 1
@@ -254,7 +256,9 @@ class TestRetryWithEventualSuccess:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt_count
                 attempt_count += 1
@@ -740,7 +744,9 @@ class TestQueueFullHandling:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 self.last_prompt = prompt
                 for event in flood_events:
@@ -810,7 +816,9 @@ class TestFakeToolDetectionRetry:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal correction_attempt
                 correction_attempt += 1
@@ -879,7 +887,9 @@ class TestFakeToolDetectionRetry:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt
                 attempt += 1
