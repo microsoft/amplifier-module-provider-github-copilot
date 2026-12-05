@@ -1,17 +1,62 @@
-# Unreleased: canonical model listing (PR91 successor)
+# Migration Guide: v2.8.x → v3.0.0
 
-`await provider.list_models()` remains valid and returns `list[ModelInfo]`, but
-now returns current SDK recommendations rather than a cached full inventory.
-Use `await provider.list_models(filters={})` for all current IDs. Optional
-`model_filters` configuration and per-call filters replace defaults; see README.
-Errors no longer become disk-cache success. Unknown catalog limits are `0`;
-inference's existing conservative budget policy is unchanged.
+- **`list_models()` returns recommendations.** It still returns
+  `list[ModelInfo]`, but now lists the SDK's current recommendations (the latest
+  model per family) instead of a cached full inventory. Use
+  `await provider.list_models(filters={})` for every current ID. Optional
+  `model_filters` configuration and per-call filters replace the defaults; see
+  the README. A failed catalog call raises an error instead of returning a disk
+  cache, and an unknown catalog limit is `0`.
+- **`github_token` is per instance.** A `github_token` in provider config is now
+  bound to its own provider instance and takes precedence over
+  `COPILOT_AGENT_TOKEN`, `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` and `GITHUB_TOKEN`.
+  Before, it was copied into the process environment only when none of those was
+  set, so a second instance with another token silently reused the first. Remove
+  a stale `github_token` from config if you want the environment variables to
+  apply.
+- **SDK dependency:** `github-copilot-sdk==1.0.15` becomes
+  `microsoft-copilot-sdk==2.0.6`. The distribution name changed at 2.0.0; the
+  import root is still `copilot`. The SDK no longer bundles the Copilot runtime:
+  it downloads and caches it on first client start.
 
-The unshipped candidate `discover_models()` extension is removed: use canonical
-`list_models(filters={})` plus local `get_model_list_info()` metadata instead.
-Consumers of that candidate must stop unpacking the old `{"models": ...}` envelope.
-Rollback to the prior provider restores its old cached-list behavior, not fresh
-account inventory. No Core/Foundation dependency or inference model pin changes.
+- **Action required (Amplifier users):** run `amplifier update`, then
+  `amplifier provider install github-copilot --force`. The update clears the
+  provider modules from the Amplifier tool environment; the install then adds
+  only `microsoft-copilot-sdk`. `provider install --force` alone installs the
+  new SDK but leaves the old `github-copilot-sdk` files beside it, and
+  `amplifier update --force` does not reinstall the provider. Without
+  `amplifier update`, first run
+  `uv pip uninstall --python "$(uv tool dir)/amplifier/bin/python" github-copilot-sdk`,
+  then the install (the order matters). Check:
+  `"$(uv tool dir)/amplifier/bin/python" -c "from copilot import RuntimeConnection as R; print(hasattr(R, 'for_spawned_stdio'))"`
+  prints `True`, and `uv pip list --python "$(uv tool dir)/amplifier/bin/python"`
+  shows no `github-copilot-sdk`. If a run reports `Required dependency
+  'microsoft-copilot-sdk' is not installed` or `RuntimeConnection has no
+  attribute 'for_spawned_stdio'`, the check above fails: repeat both commands.
+- **Output cap on `claude-haiku-4.5`:** on SDK 2.0 the Copilot runtime rejects
+  output caps below 8192 for `claude-haiku-4.5` (seen with SDK 2.0.6, runtime
+  1.0.119). Use `claude-haiku-5.5` or a cap of at least 8192.
+- **Action required (pip users):** both SDK distributions install into the same
+  `copilot` package directory, so install the new one on a clean slate:
+  `pip uninstall -y github-copilot-sdk` then
+  `pip install --force-reinstall microsoft-copilot-sdk==2.0.6`
+  (`uv pip` accepts the same arguments). Uninstalling `github-copilot-sdk`
+  after the new SDK is in place deletes shared files and breaks `import copilot`;
+  the same `--force-reinstall` command repairs that.
+- **First start needs network:** the SDK downloads the Copilot runtime once into
+  its cache (`~/.cache/copilot-sdk` on Linux, `~/Library/Caches/copilot-sdk` on
+  macOS, `%LOCALAPPDATA%\copilot-sdk` on Windows; `XDG_CACHE_HOME` and
+  `COPILOT_CLI_EXTRACT_DIR` move it) and reuses it afterwards. For offline
+  machines, start the provider once online, or copy the populated cache
+  directory over. `COPILOT_CLI_PATH` does not select a runtime for this
+  provider: the provider removes it from the runtime's environment, so use the
+  cache instead.
+- **SDK pin and support floor:** the provider pins `microsoft-copilot-sdk==2.0.6`, so a clean install gets exactly the tested version. The import-time support floor moves from `>=1.0.0` to `>=2.0.0`; older SDKs are rejected at import time.
+- **Rollback:** point the provider back at the previous release and run
+  `amplifier update`, then `amplifier provider install github-copilot --force`.
+  `provider install --force` alone leaves both SDK distributions installed with
+  mixed `copilot` files. For pip, uninstall `microsoft-copilot-sdk` first, then
+  install `github-copilot-sdk==1.0.15`.
 
 # Migration Guide: v2.7.x → v2.8.0
 
