@@ -299,7 +299,7 @@ async def _release_shared_client(client: CopilotClientWrapper | None = None) -> 
 
 # Contract: config-key hygiene — the exact set of config keys this provider
 # reads or otherwise recognizes as legitimate. Keep in sync with every
-# `self.config.get(...)` (GitHubCopilotProvider.__init__, provider.py) and
+# `self.config.get(...)` (GitHubCopilotProvider, provider.py) and
 # `config.get(...)` (_build_retry_config, provider.py) call site.
 # Warn-only sweep at mount time (see _warn_unknown_config_keys below) --
 # NEVER raises, so a typo'd or stale key does not block mount().
@@ -312,6 +312,8 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "enable_long_context",
         "reasoning_effort",
         "use_streaming",
+        "timeout",
+        "model_filters",
         # Read directly by _build_retry_config (provider.py).
         "max_retries",
         "min_retry_delay",

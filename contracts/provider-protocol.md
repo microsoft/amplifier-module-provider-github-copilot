@@ -1,7 +1,8 @@
 # Contract: Provider Protocol
 
 ## Version
-- **Current:** 1.13 (`mount:MUST:7`: the shared-client reference is released on every exit)
+- **Current:** 1.14 (`mount:MUST:9`: every literal config key read is registered, so a valid key never warns)
+- **Prior:** 1.13 (`mount:MUST:7`: the shared-client reference is released on every exit)
 - **Prior:** 1.12 (`complete:MUST:17`: `extended_thinking=False` skips the operator default effort)
 - **Prior:** 1.11 (v2.1 Kernel-Validated; `session.cost` contributor; model metadata loaded at mount)
 - **Module Reference:** amplifier_module_provider_github_copilot/provider.py
@@ -72,6 +73,7 @@ async def mount(
 | `provider-protocol:mount:MUST:6` | Registers a per-mount `session.cost` contributor |
 | `provider-protocol:mount:MUST:7` | Shared SDK client is keyed by credential hash with a refcount per key; distinct tokens get distinct clients. Each mount holds one reference: a successful mount hands it to `cleanup()`, and every other exit (failure, cancellation, a failing `cleanup()`) releases it exactly once. The last release starts the client's shutdown |
 | `provider-protocol:mount:MUST:8` | Per-model limits load at mount (bounded, non-fatal) so the first turn is sized from the configured tier |
+| `provider-protocol:mount:MUST:9` | Mount never reports a recognized top-level config key (`timeout`, `model_filters`, ...) as unknown; a test scans the source for literal `config.get(...)` / `self.config.get(...)` reads and requires each in `_KNOWN_CONFIG_KEYS` |
 
 ---
 
