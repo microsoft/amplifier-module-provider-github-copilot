@@ -7,7 +7,6 @@ The actual types come from the amplifier-core package at runtime.
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-# Re-export submodule stubs
 from .llm_errors import AbortError as AbortError
 from .llm_errors import AccessDeniedError as AccessDeniedError
 from .llm_errors import AuthenticationError as AuthenticationError
@@ -24,6 +23,12 @@ from .llm_errors import ProviderUnavailableError as ProviderUnavailableError
 from .llm_errors import QuotaExceededError as QuotaExceededError
 from .llm_errors import RateLimitError as RateLimitError
 from .llm_errors import StreamError as StreamError
+
+# Re-export submodule stubs
+from .message_models import Message as Message
+from .message_models import ModelDumpMixin
+from .message_models import ToolResultBlock as ToolResultBlock
+from .message_models import ToolSpec as ToolSpec
 
 @dataclass
 class ModelInfo:
@@ -70,20 +75,22 @@ class ConfigField:
 
 
 @dataclass
-class ChatRequest:
+class ChatRequest(ModelDumpMixin):
     """Request for chat completion."""
     model: str
     messages: list[Any]
     tools: list[Any] | None = None
     tool_choice: str | Any | None = None
     max_tokens: int | None = None
+    max_output_tokens: int | None = None
+    reasoning_effort: str | None = None
     temperature: float | None = None
     routing_model: str | None = None
     attachments: list[Any] | None = None
 
 
 @dataclass
-class ChatResponse:
+class ChatResponse(ModelDumpMixin):
     """Response from chat completion."""
     content: list[Any]
     tool_calls: list[ToolCall] | None = None
@@ -103,7 +110,7 @@ class ToolCall:
     arguments: str | dict[str, Any]
 
 
-class ToolCallBlock:
+class ToolCallBlock(ModelDumpMixin):
     """Tool call block for ChatResponse.content (ContentBlockUnion member, Pydantic BaseModel).
 
     NOTE: Field is 'input', NOT 'arguments'. ToolCall has 'arguments'.
@@ -125,7 +132,7 @@ class ToolCallBlock:
     ) -> None: ...
 
 
-class TextBlock:
+class TextBlock(ModelDumpMixin):
     """Text block for Pydantic context persistence (Pydantic BaseModel)."""
     type: str
     text: str
@@ -133,7 +140,7 @@ class TextBlock:
     def __init__(self, *, text: str, type: str = "text", **kwargs: Any) -> None: ...
 
 
-class ThinkingBlock:
+class ThinkingBlock(ModelDumpMixin):
     """Thinking block for Pydantic context persistence (Pydantic BaseModel)."""
     type: str
     thinking: str
@@ -217,6 +224,9 @@ __all__ = [
     "ConfigField",
     "ChatRequest",
     "ChatResponse",
+    "Message",
+    "ToolSpec",
+    "ToolResultBlock",
     "ToolCall",
     "ToolCallBlock",
     "TextBlock",

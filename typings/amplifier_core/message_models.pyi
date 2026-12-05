@@ -2,7 +2,11 @@
 
 from typing import Any, Literal
 
-class Message:
+class ModelDumpMixin:
+    """Pydantic v2 serialization surface shared by the core models."""
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]: ...
+
+class Message(ModelDumpMixin):
     """Message in a chat conversation (Pydantic model)."""
     role: str
     content: str | list[Any]
@@ -10,7 +14,7 @@ class Message:
     def __init__(self, *, role: str, content: str | list[Any], **kwargs: Any) -> None: ...
 
 
-class TextBlock:
+class TextBlock(ModelDumpMixin):
     """Text block in a message (Pydantic model)."""
     type: Literal["text"]
     text: str
@@ -19,7 +23,7 @@ class TextBlock:
     def __init__(self, *, text: str, type: str = "text", **kwargs: Any) -> None: ...
 
 
-class ThinkingBlock:
+class ThinkingBlock(ModelDumpMixin):
     """Thinking/reasoning block in a message (Pydantic model)."""
     type: Literal["thinking"]
     thinking: str
@@ -35,7 +39,7 @@ class ThinkingBlock:
     ) -> None: ...
 
 
-class ToolCallBlock:
+class ToolCallBlock(ModelDumpMixin):
     """Tool call block in a message (ContentBlockUnion member)."""
     type: str  # Literal["tool_call"] discriminator
     id: str
@@ -53,22 +57,31 @@ class ToolCallBlock:
     ) -> None: ...
 
 
-class ToolSpec:
+class ToolResultBlock(ModelDumpMixin):
+    """Tool execution result."""
+    type: Literal["tool_result"]
+    tool_call_id: str
+    output: Any
+
+    def __init__(self, *, tool_call_id: str, output: Any, **kwargs: Any) -> None: ...
+
+
+class ToolSpec(ModelDumpMixin):
     """Tool specification for LLM."""
     name: str
-    description: str
-    parameters: dict[str, Any] | None
+    parameters: dict[str, Any]
+    description: str | None
 
     def __init__(
         self,
         *,
         name: str,
-        description: str,
-        parameters: dict[str, Any] | None = None,
+        parameters: dict[str, Any],
+        description: str | None = None,
     ) -> None: ...
 
 
-class ToolCall:
+class ToolCall(ModelDumpMixin):
     """Tool call object (goes in ChatResponse.tool_calls, NOT in content).
 
     NOTE: Field is 'arguments', NOT 'input'. ToolCallBlock has 'input'.
@@ -87,4 +100,6 @@ __all__ = [
     "ToolCallBlock",
     "ToolCall",
     "ToolSpec",
+    "ToolResultBlock",
+    "ModelDumpMixin",
 ]

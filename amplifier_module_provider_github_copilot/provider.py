@@ -472,7 +472,7 @@ async def _run_stream_consumer(
         item = await stream_ctx._queue.get()
         if item is None:
             break
-        if hooks_available:
+        if coordinator is not None and hooks_available:
             event_name, payload = item
             try:
                 await coordinator.hooks.emit(event_name, payload)
