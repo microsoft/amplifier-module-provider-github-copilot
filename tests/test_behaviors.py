@@ -363,7 +363,7 @@ class TestSdkVersionConsistency:
     """Verify SDK version in error message matches pyproject.toml.
 
     Contract: sdk-boundary.md MUST:5 — fail at import time with clear error
-    if github-copilot-sdk is not installed.
+    if microsoft-copilot-sdk is not installed.
 
     The error message must tell users to install the CORRECT version
     that matches pyproject.toml, not a stale version.
@@ -392,8 +392,10 @@ class TestSdkVersionConsistency:
         with open(pyproject_path, "rb") as f:
             pyproject = tomllib.load(f)
         deps: list[str] = pyproject["project"]["dependencies"]
-        sdk_req = next((r for r in deps if r.startswith("github-copilot-sdk")), None)
-        assert isinstance(sdk_req, str), "pyproject.toml must declare github-copilot-sdk dependency"
+        sdk_req = next((r for r in deps if r.startswith("microsoft-copilot-sdk")), None)
+        assert isinstance(sdk_req, str), (
+            "pyproject.toml must declare microsoft-copilot-sdk dependency"
+        )
         metadata_specifier = SpecifierSet(str(Requirement(sdk_req).specifier))
 
         # Trigger the error with an old SDK version
@@ -403,7 +405,7 @@ class TestSdkVersionConsistency:
         error_msg = str(exc_info.value)
 
         # Extract version specifier from pip install instruction in error message
-        pip_match = re.search(r"pip install 'github-copilot-sdk([^']+)'", error_msg)
+        pip_match = re.search(r"pip install 'microsoft-copilot-sdk([^']+)'", error_msg)
         assert pip_match is not None and isinstance(pip_match.group(1), str), (
             "Error message must contain pip install instruction"
         )
@@ -417,67 +419,40 @@ class TestSdkVersionConsistency:
 
 
 class TestSdkVersionFloorMatchesSymbolRequirements:
-    """Guard must reject versions below the GA support-policy floor.
+    """Guard must reject versions below the 2.x support-policy floor.
 
     Contract: sdk-boundary:Membrane:MUST:5
 
-    The adapter calls ``CopilotClient(base_directory=..., mode="copilot-cli", ...)``
-    in ``sdk_adapter/client.py`` plus the 9 MinimalMode kwargs
-    (``enable_session_store``, ``enable_skills``, ``enable_file_hooks``,
-    ``enable_host_git_operations``, ``enable_on_demand_instruction_discovery``,
-    ``skip_embedding_retrieval``, ``embedding_cache_storage``,
-    ``enable_session_telemetry``, ``mcp_oauth_token_storage``) — those symbols
-    first appeared at ``1.0.0b10`` (verified against SDK b10
-    ``client.py:1573-1605``). The runtime floor is set higher, at GA (1.0.0),
-    as a SUPPORT POLICY: pre-GA betas (``bN``/``rc``) are no longer supported
-    and must be rejected at import time so users get the actionable reinstall
-    message instead of a deferred ``TypeError``.
+    The adapter calls ``CopilotClient(mode="coding-agent", runtime=..., ...)``
+    in ``sdk_adapter/client.py`` and forwards grouped session options
+    (``tools``, ``permissions``, ``inference``, ``state``, ...). Those
+    shapes first appeared in ``microsoft-copilot-sdk`` 2.0.0; earlier
+    releases (including the ``github-copilot-sdk`` 1.x line) must be rejected
+    at import time so users get the actionable reinstall message instead of a
+    deferred ``TypeError``.
     """
 
-    def test_rejects_pre_ga_one_x_versions(self) -> None:
-        """sdk-boundary:Membrane:MUST:5 — pre-GA 1.x betas must NOT pass the guard.
-
-        These pre-GA prereleases sort below the GA support floor (1.0.0) and
-        are rejected regardless of which MinimalMode kwargs they carry.
-        """
+    def test_rejects_pre_two_x_versions(self) -> None:
+        """sdk-boundary:Membrane:MUST:5 — pre-2.0 releases must NOT pass the guard."""
         from amplifier_module_provider_github_copilot import (
             _check_sdk_version,  # type: ignore[reportPrivateUsage]
         )
 
-        for stale in (
-            "1.0.0b4",
-            "1.0.0b5",
-            "1.0.0b6",
-            "1.0.0b7",
-            "1.0.0b8",
-            "1.0.0b9",
-            "1.0.0b10",
-            "1.0.0b11",
-            "1.0.0rc1",
-        ):
+        for stale in ("1.0.0b10", "1.0.0rc1", "1.0.0", "1.0.35", "2.0.0rc1"):
             with pytest.raises(ImportError) as exc_info:
                 _check_sdk_version(stale)
             msg = str(exc_info.value)
             assert stale in msg, f"Error must echo installed version {stale!r}"
-            assert "1.0.15" in msg, "Error must state the pinned target version"
+            assert "2.0.6" in msg, "Error must state the pinned target version"
 
-    def test_accepts_ga_and_above(self) -> None:
-        """sdk-boundary:Membrane:MUST:5 — GA (1.0.0) and forward satisfy the floor.
-
-        The floor is a support-policy floor at the GA line (1.0.0); the
-        symbol-availability minimum (b10) sits below it, and the pyproject pin
-        is 1.0.15. GA and every later release must satisfy the floor.
-        """
+    def test_accepts_two_x_and_above(self) -> None:
+        """sdk-boundary:Membrane:MUST:5 — 2.0.0 and forward satisfy the floor."""
         from amplifier_module_provider_github_copilot import (
             _check_sdk_version,  # type: ignore[reportPrivateUsage]
         )
 
-        for ok in ("1.0.0", "1.0.1", "1.1.0", "2.0.0"):
+        for ok in ("2.0.0", "2.0.1", "2.0.6", "2.1.0", "3.0.0"):
             _check_sdk_version(ok)  # must not raise
-
-        # Pre-GA betas are now below the support floor.
-        with pytest.raises(ImportError):
-            _check_sdk_version("1.0.0b10")
 
     def test_message_format_invariants_preserved(self) -> None:
         """Pre-existing message anchors survive the floor tightening.
@@ -501,14 +476,14 @@ class TestSdkVersionFloorMatchesSymbolRequirements:
         pyproject_path = Path(__file__).parent.parent / "pyproject.toml"
         with open(pyproject_path, "rb") as f:
             deps: list[str] = tomllib.load(f)["project"]["dependencies"]
-        sdk_req = next(d for d in deps if d.startswith("github-copilot-sdk"))
+        sdk_req = next(d for d in deps if d.startswith("microsoft-copilot-sdk"))
         pinned = sdk_req.split("==", 1)[1]
 
         with pytest.raises(ImportError) as exc_info:
-            _check_sdk_version("1.0.0b6")
+            _check_sdk_version("1.0.35")
         msg = str(exc_info.value)
-        assert "github-copilot-sdk" in msg
-        assert f"pip install 'github-copilot-sdk=={pinned}'" in msg
+        assert "microsoft-copilot-sdk" in msg
+        assert f"pip install 'microsoft-copilot-sdk=={pinned}'" in msg
         assert "amplifier provider install" in msg
 
 

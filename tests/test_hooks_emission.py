@@ -11,6 +11,7 @@ Evidence: Canonical providers (anthropic, openai, azure-openai) emit these hooks
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -389,6 +390,91 @@ class TestLlmResponseEvent:
         assert data["sdk_pid"] == "12345"
 
     @pytest.mark.asyncio
+    async def test_llm_response_model_is_the_model_actually_used(
+        self,
+        mock_coordinator: MagicMock,
+    ) -> None:
+        """For auto, model is the resolved id; the requested id is kept apart.
+
+        Contract: observability:Events:SHOULD:4
+        """
+        from amplifier_module_provider_github_copilot.observability import llm_lifecycle
+
+        async with llm_lifecycle(mock_coordinator, "auto") as ctx:
+            await ctx.emit_response_ok(
+                usage_input=1,
+                usage_output=1,
+                finish_reason="stop",
+                content_blocks=1,
+                tool_calls=0,
+                resolved_model="model-x",
+            )
+        async with llm_lifecycle(mock_coordinator, "auto") as ctx:
+            await ctx.emit_response_ok(
+                usage_input=1,
+                usage_output=1,
+                finish_reason="stop",
+                content_blocks=1,
+                tool_calls=0,
+            )
+        async with llm_lifecycle(mock_coordinator, "claude-sonnet-5.5") as ctx:
+            await ctx.emit_response_ok(
+                usage_input=1,
+                usage_output=1,
+                finish_reason="stop",
+                content_blocks=1,
+                tool_calls=0,
+            )
+
+        payloads = [
+            call[0][1]
+            for call in mock_coordinator.hooks.emit.call_args_list
+            if call[0][0] == "llm:response"
+        ]
+        auto, unresolved, explicit = payloads
+        assert auto["model"] == "model-x"
+        assert auto["requested_model"] == "auto"
+        assert auto["resolved_model"] == "model-x"
+        assert unresolved["model"] == "auto"
+        assert "requested_model" not in unresolved
+        assert explicit["model"] == "claude-sonnet-5.5"
+        assert "requested_model" not in explicit
+        assert "resolved_model" not in explicit
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cost,expected", [(Decimal("0.042"), "0.042"), (None, None)], ids=["known", "unknown"]
+    )
+    async def test_llm_response_usage_carries_cost_as_exact_string_or_none(
+        self,
+        mock_coordinator: MagicMock,
+        cost: Decimal | None,
+        expected: str | None,
+    ) -> None:
+        """llm:response usage always has cost_usd: exact string, or None when unknown.
+
+        Contract: observability:Cost:MUST:1
+        """
+        from amplifier_module_provider_github_copilot.observability import llm_lifecycle
+
+        async with llm_lifecycle(mock_coordinator, "claude-sonnet-5.5") as ctx:
+            await ctx.emit_response_ok(
+                usage_input=1,
+                usage_output=1,
+                usage_cost_usd=cost,
+                finish_reason="stop",
+                content_blocks=1,
+                tool_calls=0,
+            )
+
+        payload = next(
+            call[0][1]
+            for call in mock_coordinator.hooks.emit.call_args_list
+            if call[0][0] == "llm:response"
+        )
+        assert payload["usage"]["cost_usd"] == expected
+
+    @pytest.mark.asyncio
     async def test_llm_response_usage_includes_cache_read_tokens_when_present(
         self,
         mock_coordinator: MagicMock,
@@ -554,6 +640,7 @@ class TestLlmLifecycleOrphanGuard:
                     tool_count=0,
                     streaming=False,
                     timeout=30.0,
+                    request_id="req-1",
                 )
                 raise RuntimeError("sdk failure")
 
@@ -630,6 +717,41 @@ class TestEventOrdering:
         assert request_idx < response_idx, (
             f"llm:request ({request_idx}) must precede llm:response ({response_idx})"
         )
+
+    @pytest.mark.asyncio
+    async def test_llm_request_carries_the_call_request_id(
+        self,
+        mock_coordinator: MagicMock,
+        sample_request: dict[str, Any],
+    ) -> None:
+        """llm:request carries the same request_id the SDK call (and its stream events) use.
+
+        Contract: observability:Events:MUST:7
+
+        Mutation check: drop request_id from the payload → the kernel invents a
+        different id and stream_block events no longer join the call.
+        """
+        from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
+
+        provider = GitHubCopilotProvider(
+            config={"model": "claude-opus-4.5", "use_streaming": False, "debug": False},
+            coordinator=mock_coordinator,
+        )
+        seen: list[str] = []
+
+        async def mock_execute(*args: Any, request_id: str, **kwargs: Any) -> None:
+            seen.append(request_id)
+
+        provider._execute_sdk_completion = mock_execute  # type: ignore[method-assign]
+
+        await provider.complete(sample_request, model="claude-opus-4.5")  # type: ignore[arg-type]
+
+        request_payload = next(
+            call[0][1]
+            for call in mock_coordinator.hooks.emit.call_args_list
+            if call[0][0] == "llm:request"
+        )
+        assert seen and request_payload["request_id"] == seen[0]
 
 
 # ────────────────────────────────────────────────────────────────────────────

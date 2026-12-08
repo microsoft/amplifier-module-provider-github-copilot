@@ -38,22 +38,16 @@ def _stub_copilot_client():
     constructor_calls: list[dict[str, Any]] = []
 
     class FakeCopilotClient:
-        def __init__(
-            self,
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str,
-        ) -> None:
+        def __init__(self, **kwargs: Any) -> None:
+            runtime = kwargs["runtime"]
             constructor_calls.append(
                 {
-                    "base_directory": base_directory,
-                    "github_token": github_token,
-                    "log_level": log_level,
-                    "env": env,
-                    "mode": mode,
+                    "base_directory": runtime.base_directory,
+                    "runtime_path": getattr(runtime, "path", None),
+                    "github_token": (kwargs.get("github") or {}).get("token"),
+                    "log_level": kwargs["observability"]["log_level"],
+                    "env": runtime.env,
+                    "mode": kwargs["mode"],
                 }
             )
 
@@ -108,12 +102,12 @@ async def test_token_branch_passes_provider_home_to_sdk(
     assert kwargs["base_directory"] == str(target_home), (
         f"base_directory must equal str(provider_home); got {kwargs['base_directory']!r}"
     )
-    assert kwargs["mode"] == "copilot-cli", "Wiring:MUST:1 — mode must be copilot-cli"
-    # Wiring:MUST:5 — cli_path MUST NOT be pinned (SDK falls back to bundled
-    # binary once COPILOT_CLI_PATH is scrubbed). Catches RCE-class regression
-    # where a future edit reintroduces explicit cli_path pinning.
-    assert "cli_path" not in kwargs or kwargs.get("cli_path") is None, (
-        f"cli_path MUST NOT be pinned; got {kwargs.get('cli_path')!r}"
+    assert kwargs["mode"] == "coding-agent", "Wiring:MUST:1 — mode must be coding-agent"
+    # Wiring:MUST:5 — the runtime path MUST NOT be pinned (the SDK resolves its
+    # own runtime once COPILOT_CLI_PATH is scrubbed). Catches RCE-class
+    # regression where a future edit reintroduces explicit path pinning.
+    assert kwargs["runtime_path"] is None, (
+        f"runtime path MUST NOT be pinned; got {kwargs['runtime_path']!r}"
     )
 
 
@@ -132,21 +126,11 @@ async def test_base_directory_drives_copilot_home(
     captured_kwargs: dict[str, Any] = {}
 
     class FakeCopilotClient:
-        def __init__(
-            self,
-            *,
-            base_directory: str,
-            log_level: str,
-            env: dict[str, str],
-            github_token: str | None = None,
-            mode: str,
-        ) -> None:
+        def __init__(self, **kwargs: Any) -> None:
             captured_kwargs.update(
                 {
-                    "base_directory": base_directory,
-                    "log_level": log_level,
-                    "env": env,
-                    "github_token": github_token,
+                    "base_directory": kwargs["runtime"].base_directory,
+                    "env": kwargs["runtime"].env,
                 }
             )
 
@@ -267,23 +251,8 @@ async def test_env_is_replace_not_merge(
     captured_kwargs: dict[str, Any] = {}
 
     class FakeCopilotClient:
-        def __init__(
-            self,
-            *,
-            base_directory: str,
-            log_level: str,
-            env: dict[str, str],
-            github_token: str | None = None,
-            mode: str,
-        ) -> None:
-            captured_kwargs.update(
-                {
-                    "base_directory": base_directory,
-                    "log_level": log_level,
-                    "env": env,
-                    "github_token": github_token,
-                }
-            )
+        def __init__(self, **kwargs: Any) -> None:
+            captured_kwargs.update({"env": kwargs["runtime"].env})
 
         async def start(self) -> None:
             return None
@@ -311,24 +280,16 @@ def test_scrub_sdk_env_removes_exactly_the_three_keys() -> None:
     (tests/conftest.py) build their CopilotClient env via this helper, so the
     parity between them is mechanical. The pinned set is:
 
-    - ``COPILOT_HOME`` — SDK injects from ``base_directory`` (b10
-      ``client.py:3199``); ambient value would override the provider's
+    - ``COPILOT_HOME`` — the SDK derives it from the runtime's
+      ``base_directory``; an ambient value would override the provider's
       explicit path wiring.
-    - ``COPILOT_CLI_PATH`` — SDK resolves from the bundled binary it locates
-      itself (b10 ``client.py:1202,1206``); ambient value would let a
-      foreign binary execute under SDK identity.
-    - ``COPILOT_SDK_AUTH_TOKEN`` — SDK only writes this into the spawned
-      subprocess env when an explicit ``github_token`` is passed (b10
-      ``client.py:3188-3189``); ambient value would otherwise survive into
-      the child on the no-token branch and authenticate against a
-      credential the provider never resolved (Auth:MUST:6 violation).
-
-    Non-scrub rationale, ``COPILOT_MCP_APPS``: b10 also reads this env var
-    as a process-level feature gate (b10 ``client.py:1707``), but the
-    session-level ``create_session(enable_mcp_apps=False)`` default
-    overrides it; the env gate only governs whether the runtime *can*
-    honor the opt-in, not whether it auto-enables. If b10 semantics
-    change so the env var becomes auto-enabling, add it here.
+    - ``COPILOT_CLI_PATH`` — the SDK resolves the runtime binary
+      itself; an ambient value would let a foreign binary execute under SDK
+      identity.
+    - ``COPILOT_SDK_AUTH_TOKEN`` — the SDK only writes this into the spawned
+      subprocess env when an explicit token is passed; an ambient value would
+      otherwise survive into the child on the no-token branch and authenticate
+      against a credential the provider never resolved (Auth:MUST:6 violation).
 
     If a future change adds another SDK-overriding env var, update
     SDK_ENV_SCRUB_KEYS and extend this test.
@@ -377,11 +338,10 @@ async def test_no_token_branch_drops_ambient_copilot_sdk_auth_token(
 ) -> None:
     """No-token branch MUST NOT forward an ambient COPILOT_SDK_AUTH_TOKEN to the SDK.
 
-    b10 ``client.py:3188-3189`` only sets ``env["COPILOT_SDK_AUTH_TOKEN"]``
-    when ``opts.github_token`` is truthy; on the no-token branch the
-    provider does not pass ``github_token``, so without scrubbing, any
-    parent-shell value survives into the spawned process and authenticates
-    against a credential the provider never resolved.
+    The SDK only sets ``COPILOT_SDK_AUTH_TOKEN`` when an explicit token is
+    passed; on the no-token branch the provider passes none, so without
+    scrubbing, any parent-shell value survives into the spawned process and
+    authenticates against a credential the provider never resolved.
 
     Contract: filesystem-layout:Wiring:MUST:5, Auth:MUST:6
     """

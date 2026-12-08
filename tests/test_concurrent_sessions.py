@@ -61,14 +61,7 @@ class TestConcurrentSessions:
 
         mock_client_instance.create_session = mock_create_session
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> Any:
+        def construct_client(**kwargs: Any) -> Any:
             return mock_client_instance
 
         # Patch CopilotClient in _imports.py
@@ -130,14 +123,7 @@ class TestConcurrentSessions:
             spec=_StubCopilotClient.create_session, return_value=mock_session
         )
 
-        def construct_client(
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> Any:
+        def construct_client(**kwargs: Any) -> Any:
             return mock_client_instance
 
         # Patch CopilotClient in _imports.py

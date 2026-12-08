@@ -70,11 +70,11 @@ class TestPermissionRequestHandlerInstalled:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert "on_permission_request" in kwargs, (
-            "PermissionRequest:MUST:1 — create_session must include on_permission_request"
+        assert "on_request" in kwargs["permissions"], (
+            "PermissionRequest:MUST:1 — create_session must include permissions.on_request"
         )
-        assert callable(kwargs["on_permission_request"]), (
-            "PermissionRequest:MUST:1 — on_permission_request must be callable"
+        assert callable(kwargs["permissions"]["on_request"]), (
+            "PermissionRequest:MUST:1 — permissions.on_request must be callable"
         )
 
     @pytest.mark.asyncio
@@ -92,8 +92,8 @@ class TestPermissionRequestHandlerInstalled:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        assert "on_permission_request" in kwargs, (
-            "PermissionRequest:MUST:1 — handler must be installed when tools provided"
+        assert "on_request" in kwargs["permissions"], (
+            "permissions.on_request must be forwarded to create_session"
         )
 
 
@@ -195,7 +195,7 @@ class TestPermissionHandlerIsDenyPermissionRequest:
             pass
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
-        installed_handler = kwargs["on_permission_request"]
+        installed_handler = kwargs["permissions"]["on_request"]
 
         # Verify the installed handler is exactly deny_permission_request
         assert installed_handler is deny_permission_request, (

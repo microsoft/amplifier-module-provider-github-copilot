@@ -1,11 +1,16 @@
 # Contract: Error Hierarchy
 
 ## Version
-- **Current:** 1.2
+- **Current:** 1.7
 - **Module Reference:** amplifier_module_provider_github_copilot/error_translation.py, provider.py
 - **History:**
   - 1.1 (2026-03-15) — Removed erroneous `src/` prefix
   - 1.2 (2026-04-04) — Added AbortError:MUST:2 (asyncio.timeout expiry must not produce AbortError)
+  - 1.3 (2026-12-03) — 403 maps to AccessDeniedError; translated errors carry status_code and retry_after (Translation:MUST:4)
+  - 1.4 (2026-12-05) — A numeric string pattern is an HTTP status matched as a status token; `status_code` is set only from the exception or a stated status (Translation:MUST:4, :5)
+  - 1.5 (2026-12-06) — A session error event keeps its `status_code`; the exception's own status is matched first (Translation:MUST:4, :5)
+  - 1.6 (2026-12-06) — Context-length leading phrases win over a status stated in the message; `failed with <status>` is a status form (Translation:MUST:5)
+  - 1.7 (2026-12-06) — A missing or empty `errors.yaml` raises ConfigurationError instead of loading an empty config (config:MUST:5; replaces config:SHOULD:1)
 - **Config:** amplifier_module_provider_github_copilot/config/errors.yaml
 - **Kernel Source:** `amplifier_core.llm_errors`
 - **Status:** Specification
@@ -63,7 +68,8 @@ class LLMError(Exception):
 
 | SDK Error Pattern | Kernel Error | Retryable |
 |-------------------|--------------|-----------|
-| `AuthenticationError`, 401, 403 | `AuthenticationError` | No |
+| `AuthenticationError`, 401 | `AuthenticationError` (`status_code=401`) | No |
+| `PermissionDeniedError`, 403 | `AccessDeniedError` (`status_code=403`) | No |
 | `RateLimitError`, 429 | `RateLimitError` | Yes |
 | `QuotaExceededError` | `QuotaExceededError` | No |
 | `TimeoutError` | `LLMTimeoutError` | Yes |
@@ -101,10 +107,17 @@ when an unsupported MIME type is sent (e.g., `image/tiff`).
 version: "1.0"
 
 error_mappings:
-  - sdk_patterns: ["AuthenticationError", "InvalidTokenError", "PermissionDeniedError"]
-    string_patterns: ["401", "403", "unauthorized", "permission denied"]
+  - sdk_patterns: ["PermissionDeniedError", "AccessDeniedError"]
+    string_patterns: ["403", "permission denied"]
+    kernel_error: AccessDeniedError
+    retryable: false
+    status_code: 403
+
+  - sdk_patterns: ["AuthenticationError", "InvalidTokenError"]
+    string_patterns: ["401", "unauthorized"]
     kernel_error: AuthenticationError
     retryable: false
+    status_code: 401
 
   - sdk_patterns: ["RateLimitError"]
     string_patterns: ["429", "rate limit"]
@@ -219,7 +232,7 @@ Error config loading supports two paths:
 Both paths MUST:
 - Parse `context_extraction` patterns
 - Produce identical `ErrorConfig` objects
-- Fall back gracefully when config is missing (default to `ProviderUnavailableError`, `retryable=False` — conservative non-retry per Golden Vision V2)
+- Raise `ConfigurationError` when the config file is missing or empty (an empty config would map every error to the default)
 
 ---
 
@@ -239,6 +252,8 @@ Both paths MUST:
 | `error-hierarchy:Translation:MUST:1` | Never raises |
 | `error-hierarchy:Translation:MUST:2` | Uses config patterns |
 | `error-hierarchy:Translation:MUST:3` | Chains original exception |
+| `error-hierarchy:Translation:MUST:4` | Sets `status_code` and `retry_after` on the translated error: a numeric value the raised exception carries wins; otherwise the mapping `status_code` (401, 403, 404, 429) stands only when the exception type or the message states that status, and the message-parsed `retry_after` stands |
+| `error-hierarchy:Translation:MUST:5` | A purely numeric `string_patterns` entry is an HTTP status, matched as a whole number that opens the message or follows `http`, `status`, `code`, `failed`, `failed with` or an `...Error` prefix and is not glued to a unit or word; mappings are chosen by the exception's own `status_code` (a `session.error` event's status is carried on the exception), then exception type name, then the `leading_phrases` of a mapping (context length: "prompt is too long", "context length"; a stated 429 or 400 on such a message stays a context error), then stated status, then the other message phrases; a number inside other text (a token limit, a duration, an id) never selects a mapping |
 
 ### RateLimit
 
@@ -285,7 +300,7 @@ Both paths MUST:
 | `error-hierarchy:config:MUST:2` | Client loading includes context_extraction |
 | `error-hierarchy:config:MUST:3` | Both loading paths produce identical results |
 | `error-hierarchy:config:MUST:4` | Client config supports context extraction |
-| `error-hierarchy:config:SHOULD:1` | Missing config falls back gracefully |
+| `error-hierarchy:config:MUST:5` | If errors.yaml is absent from `config/data/` (resource lookup and file fallback) or is an empty document, loading raises ConfigurationError, and `complete()` loads it before any SDK call |
 
 ---
 

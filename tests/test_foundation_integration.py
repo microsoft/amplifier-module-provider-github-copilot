@@ -30,9 +30,9 @@ class TestConfigPackage:
     """AC-4: Config path uses importlib.resources."""
 
     def test_error_config_loads_with_fallback(self) -> None:
-        """Error config loading falls back gracefully.
+        """Error config loads from the bundled file.
 
-        Contract: error-hierarchy:config:SHOULD:1, error-hierarchy:config:MUST:2
+        Contract: error-hierarchy:config:MUST:2
         """
         from amplifier_module_provider_github_copilot.error_translation import ErrorConfig
         from amplifier_module_provider_github_copilot.sdk_adapter.client import (
@@ -42,8 +42,8 @@ class TestConfigPackage:
         # Should return ErrorConfig (either loaded or default)
         config = _load_error_config_once()
         assert isinstance(config, ErrorConfig)
-        assert len(config.mappings) == 17, (
-            "error-hierarchy:config:MUST:2 — expected 17 error mappings from errors.yaml, "
+        assert len(config.mappings) == 18, (
+            "error-hierarchy:config:MUST:2 — expected 18 error mappings from errors.yaml, "
             f"got {len(config.mappings)}"
         )
 

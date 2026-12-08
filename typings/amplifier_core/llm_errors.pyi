@@ -8,6 +8,8 @@ class LLMError(Exception):
     provider: str | None
     retryable: bool
     delay_multiplier: float
+    status_code: int | None
+    retry_after: float | None
 
     def __init__(
         self,

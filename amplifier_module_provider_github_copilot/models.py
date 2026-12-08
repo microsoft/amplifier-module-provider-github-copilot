@@ -73,9 +73,18 @@ from amplifier_module_provider_github_copilot.config_loader import (
 # =============================================================================
 from .sdk_adapter import (  # noqa: E402
     CopilotModelInfo,
+    ModelPricing,
+    TokenRates,
     resolve_effective_window,
     sdk_model_to_copilot_model,
 )
+
+
+class CopilotAmplifierModelInfo(AmplifierModelInfo):
+    """ModelInfo plus the descriptive price block the Amplifier CLI renders."""
+
+    pricing_details: dict[str, Any] | None = None
+
 
 # Re-export for backward compatibility
 __all__ = [
@@ -115,11 +124,50 @@ def _format_long_millions(tokens: int) -> str:
     return f"{text}M"
 
 
+def _rates_view(rates: TokenRates) -> dict[str, str]:
+    return {
+        "input": format(rates.input, "f"),
+        "output": format(rates.output, "f"),
+        "cache_read": format(rates.cache_read, "f"),
+        "cache_write_5m": format(rates.cache_write_5m, "f"),
+        "cache_write_1h": format(rates.cache_write_1h, "f"),
+    }
+
+
+def _pricing_details(pricing: ModelPricing | None) -> dict[str, Any] | None:
+    """Build the ``pricing_details`` block the Amplifier CLI renders.
+
+    Contract: sdk-boundary:ModelDiscovery:MUST:7
+    """
+    if pricing is None:
+        return None
+    details: dict[str, Any] = {
+        "version": 1,
+        "currency": "USD",
+        "unit": "per_million_tokens",
+        "basis": "standard_global",
+        "modifiers": {},
+    }
+    if pricing.long_context is None:
+        details["kind"] = "fixed"
+        details["rates"] = _rates_view(pricing.standard)
+    else:
+        details["kind"] = "tiered"
+        details["threshold_tokens"] = pricing.threshold_tokens
+        details["threshold_basis"] = (
+            "input_tokens+cache_read_input_tokens+cache_creation_input_tokens"
+        )
+        details["tiers"] = [
+            {"up_to": pricing.threshold_tokens, "rates": _rates_view(pricing.standard)},
+            {"above": pricing.threshold_tokens, "rates": _rates_view(pricing.long_context)},
+        ]
+    return details
+
+
 def copilot_model_to_amplifier_model(
     model: CopilotModelInfo, *, catalog: bool = False
-) -> AmplifierModelInfo:
+) -> CopilotAmplifierModelInfo:
     """Translate CopilotModelInfo to amplifier_core.ModelInfo.
-
     Contract: sdk-boundary:ModelDiscovery:MUST:3
     - MUST translate CopilotModelInfo to amplifier_core.ModelInfo (kernel contract)
     - MUST map: id, display_name, context_window, max_output_tokens, capabilities
@@ -197,13 +245,33 @@ def copilot_model_to_amplifier_model(
         model.context_window_default if model.context_window_default > 0 else model.context_window
     )
 
-    return AmplifierModelInfo(
+    # Core ``pricing`` is one flat rate set, so tiered models leave it unset
+    # rather than flattening a tier (``pricing_details`` carries both tiers).
+    # Older Core versions lack the field.
+    flat_pricing: dict[str, Any] = {}
+    if (
+        model.pricing is not None
+        and model.pricing.long_context is None
+        and "pricing" in AmplifierModelInfo.model_fields
+    ):
+        rates = model.pricing.standard
+        flat_pricing["pricing"] = {
+            "input_per_million": float(rates.input),
+            "output_per_million": float(rates.output),
+            "cache_read_per_million": float(rates.cache_read),
+            "cache_write_per_million": float(rates.cache_write_5m),
+            "currency": "USD",
+        }
+
+    return CopilotAmplifierModelInfo(
         id=model.id,
         display_name=model.name,
         context_window=context_window,
         max_output_tokens=model.max_output_tokens,
         capabilities=capabilities,
         defaults=defaults,
+        pricing_details=_pricing_details(model.pricing),
+        **flat_pricing,
     )
 
 
@@ -271,8 +339,13 @@ async def fetch_and_map_models(
         - List of CopilotModelInfo (for caching to disk)
     """
     copilot_models = await fetch_models(client)
-    amplifier_models = [copilot_model_to_amplifier_model(m) for m in copilot_models]
+    amplifier_models: list[AmplifierModelInfo] = [
+        copilot_model_to_amplifier_model(m) for m in copilot_models
+    ]
     return amplifier_models, copilot_models
+
+
+_CATALOG_RETRY_DELAYS = (0.25, 0.75)  # seconds; bounds the catalog fetch to 3 attempts
 
 
 async def discover_and_map_models(client: Any) -> list[AmplifierModelInfo]:
@@ -280,8 +353,27 @@ async def discover_and_map_models(client: Any) -> list[AmplifierModelInfo]:
 
     Unlike the legacy fetch helpers, this path neither wraps typed authentication/
     network errors as generic unavailability nor allows cached inventory. Metadata
-    policy defaults cannot invent limits on this catalog path.
+    policy defaults cannot invent limits on this catalog path. A transient
+    (retryable) failure is retried within a short bound; the last typed error is
+    raised, never an empty list.
+
+    Contract: provider-protocol:list_models:MUST:3
     """
+    import asyncio
+
+    from .error_translation import LLMError
+
+    for delay in _CATALOG_RETRY_DELAYS:
+        try:
+            return await _discover_once(client)
+        except LLMError as exc:
+            if not exc.retryable:
+                raise
+            await asyncio.sleep(delay)
+    return await _discover_once(client)
+
+
+async def _discover_once(client: Any) -> list[AmplifierModelInfo]:
     from .error_translation import LLMError, load_error_config, translate_sdk_error
 
     try:

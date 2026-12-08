@@ -214,6 +214,9 @@ class TestF035P4ConfigurationError:
             # event_router's session.error handling.
             "Session error: Execution failed: Reasoning effort 'high' is not "
             "supported for model 'claude-haiku-4.5'.",
+            # Runtime rejects a max_output_tokens override below its model default.
+            "Session error: Execution failed: Output token limit 8192 exceeds the "
+            "advertised maximum of 256 tokens",
         ],
     )
     def test_config_error_patterns(

@@ -18,6 +18,14 @@ from amplifier_module_provider_github_copilot.streaming import (
 )
 
 
+class _UsageData:
+    """Base for ``assistant.usage`` data doubles; SDK usage data always carries these."""
+
+    ai_credits_status = None
+    copilot_usage = None
+    cost = None
+
+
 class TestEventClassificationOverlapValidation:
     """Validate production event config has no overlaps.
 
@@ -393,7 +401,7 @@ class TestUsageEventHelpers:
             extract_usage_data,
         )
 
-        class MockData:
+        class MockData(_UsageData):
             input_tokens = 200
             output_tokens = 100
 
@@ -479,7 +487,7 @@ class TestUsageEventHelpers:
             extract_usage_data,
         )
 
-        class MockData:
+        class MockData(_UsageData):
             input_tokens = 200
             output_tokens = 75
             # Deliberately no total_tokens — mirrors real SDK Usage object
@@ -526,7 +534,7 @@ class TestUsageEventHelpers:
             extract_usage_data,
         )
 
-        class MockData:
+        class MockData(_UsageData):
             input_tokens = 7432
             output_tokens = 500
             cache_read_tokens = 63128.0  # SDK sends float
@@ -575,7 +583,7 @@ class TestUsageEventHelpers:
             event: object = {"data": data}
         else:
 
-            class _Data:
+            class _Data(_UsageData):
                 input_tokens = 100
                 output_tokens = 50
 
@@ -592,6 +600,75 @@ class TestUsageEventHelpers:
         assert result is not None  # narrowed for pyright
         assert result["cache_read_tokens"] == expected
         assert result["cache_write_tokens"] == expected
+
+    @pytest.mark.parametrize("shape", ["dict", "object"])
+    def test_extract_usage_data_forwards_reasoning_tokens(self, shape: str) -> None:
+        """Contract: streaming-contract:usage:MUST:4
+
+        ``reasoning_tokens`` flows from the SDK event through the accumulator to
+        the kernel Usage; an absent field stays ``None``.
+        """
+        from amplifier_core import Usage
+
+        from amplifier_module_provider_github_copilot.sdk_adapter.event_helpers import (
+            extract_usage_data,
+        )
+        from amplifier_module_provider_github_copilot.streaming import StreamingAccumulator
+
+        class _Data(_UsageData):
+            input_tokens = 100
+            output_tokens = 50
+            reasoning_tokens = 32
+
+        class _Event:
+            data = _Data()
+
+        event: object = (
+            {"data": {"input_tokens": 100, "output_tokens": 50, "reasoning_tokens": 32}}
+            if shape == "dict"
+            else _Event()
+        )
+        usage = extract_usage_data(event)
+        assert usage is not None
+        assert usage["reasoning_tokens"] == 32
+
+        acc = StreamingAccumulator()
+        acc.usage = usage
+        response = acc.to_chat_response()
+        assert isinstance(response.usage, Usage)
+        assert response.usage.reasoning_tokens == 32
+
+        absent = extract_usage_data({"data": {"input_tokens": 1, "output_tokens": 1}})
+        assert absent is not None
+        assert absent["reasoning_tokens"] is None
+
+    @pytest.mark.parametrize("shape", ["dict", "object"])
+    def test_auto_request_surfaces_resolved_model_in_metadata(self, shape: str) -> None:
+        """Contract: streaming-contract:usage:MUST:5
+
+        An ``auto`` turn reports the model the runtime chose; an explicit model
+        request reports none.
+        """
+        from amplifier_module_provider_github_copilot.sdk_adapter.event_helpers import (
+            extract_usage_data,
+        )
+        from amplifier_module_provider_github_copilot.streaming import StreamingAccumulator
+
+        def event(is_auto: bool) -> object:
+            fields = {"input_tokens": 1, "output_tokens": 1, "model": "model-x", "is_auto": is_auto}
+            if shape == "dict":
+                return {"data": fields}
+            return type("_Event", (), {"data": type("_Data", (_UsageData,), fields)()})()
+
+        def metadata(is_auto: bool) -> dict[str, object] | None:
+            usage = extract_usage_data(event(is_auto))
+            assert usage is not None
+            acc = StreamingAccumulator()
+            acc.usage = usage
+            return acc.to_chat_response().metadata
+
+        assert metadata(True) == {"github_copilot_resolved_model": "model-x"}
+        assert metadata(False) is None
 
     def test_stream_accumulator_build_response_passes_cache_tokens_to_usage(self) -> None:
         """Contract: streaming-contract:usage:MUST:2
@@ -736,7 +813,7 @@ class TestUsageEventHelpers:
             extract_usage_data,
         )
 
-        class MockData:
+        class MockData(_UsageData):
             pass
 
         MockData.input_tokens = sdk_input  # type: ignore[attr-defined]
@@ -788,7 +865,7 @@ class TestUsageEventHelpers:
             }
         else:
 
-            class _Data:
+            class _Data(_UsageData):
                 input_tokens = 100
                 output_tokens = 5
                 cache_read_tokens = 0.0

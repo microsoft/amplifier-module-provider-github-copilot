@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,6 +133,10 @@ class ErrorMapping:
         kernel_error: Target kernel error type name.
         retryable: Whether the error is retryable.
         extract_retry_after: Whether to extract retry_after from message.
+        status_code: HTTP status the mapping stands for, carried on the kernel error.
+        leading_phrases: Phrases that name the cause outright and are matched before a
+            status stated in the message (a 429 or 400 prefix on "prompt is too long"
+            does not make it a rate limit). They must also be listed in string_patterns.
         context_extraction: Optional list of context extraction patterns.
 
     """
@@ -143,6 +148,8 @@ class ErrorMapping:
     extract_retry_after: bool = False
     context_extraction: list[ContextExtraction] = field(default_factory=_context_list)
     overloaded: bool = False
+    status_code: int | None = None
+    leading_phrases: list[str] = field(default_factory=_str_list)
 
 
 def _mapping_list() -> list[ErrorMapping]:
@@ -191,13 +198,13 @@ def _load_error_config_cached(config_path_str: str | None) -> ErrorConfig:
         # Load from file path
         path = Path(config_path_str)
         if not path.exists():
-            return ErrorConfig()
+            raise ConfigurationError(f"Error config not found: {path}", provider=PROVIDER_ID)
 
         with path.open(encoding="utf-8") as f:
             data = yaml.safe_load(f)
 
     if not data:
-        return ErrorConfig()
+        raise ConfigurationError("Error config is empty", provider=PROVIDER_ID)
 
     mappings: list[ErrorMapping] = []
     for mapping_data in data.get("error_mappings", []):
@@ -220,6 +227,8 @@ def _load_error_config_cached(config_path_str: str | None) -> ErrorConfig:
                 extract_retry_after=mapping_data.get("extract_retry_after", False),
                 context_extraction=context_extraction,
                 overloaded=mapping_data.get("overloaded", False),
+                status_code=mapping_data.get("status_code"),
+                leading_phrases=mapping_data.get("leading_phrases", []),
             )
         )
 
@@ -286,6 +295,9 @@ def _matches_mapping(exc: Exception, mapping: ErrorMapping) -> bool:
     - Pattern 'Error' matched every exception
     - Pattern 'TimeoutError' matched 'LLMTimeoutError'
 
+    Purely numeric string patterns are HTTP statuses and are matched
+    separately by :func:`_matches_status`.
+
     Args:
         exc: The exception to check.
         mapping: The mapping to match against.
@@ -304,10 +316,74 @@ def _matches_mapping(exc: Exception, mapping: ErrorMapping) -> bool:
 
     # Check string patterns in message (substring match is intentional here)
     for pattern in mapping.string_patterns:
-        if pattern.lower() in exc_message:
+        if not pattern.isdigit() and pattern.lower() in exc_message:
             return True
 
     return False
+
+
+def _matches_status(exc: Exception, mapping: ErrorMapping) -> bool:
+    """Check whether the message states one of the mapping's HTTP statuses.
+
+    A status counts only as a whole number that opens the message or follows
+    ``http`` (optionally ``HTTP/1.1``), ``status``, ``code``, ``failed`` or an
+    ``...Error`` prefix (optionally with a JSON-RPC code in between), and is not
+    glued to a unit or word, so a token limit, duration or id that happens to
+    contain 401 is not an auth error. ``failed with 401`` counts only when the
+    number ends the message, is followed by punctuation, or by a capitalised
+    reason (``401 Unauthorized``), not by ordinary prose (``401 seconds``).
+    """
+    message = str(exc)
+    return any(
+        re.search(
+            rf"(?:^|\b(?:http(?:/\d(?:\.\d)?)?|status|code|failed|\w*error)\W{{0,3}}(?:-?\d+\W{{1,3}})?)"
+            rf"(?<!\d){pattern}(?!\w)"
+            rf"|\b(?:failed|\w*error)\s+with\s+(?<!\d){pattern}(?!\w)(?=\s*$|\s*[:;,.)\]]|\s+(?-i:[A-Z]))",
+            message,
+            re.I,
+        )
+        for pattern in mapping.string_patterns
+        if pattern.isdigit()
+    )
+
+
+def _own_status(exc: Exception) -> int | None:
+    """The HTTP status the exception carries, if it is a plausible one."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+        return None
+    return status
+
+
+def _find_mapping(exc: Exception, config: ErrorConfig) -> tuple[ErrorMapping | None, int | None]:
+    """Pick the mapping for ``exc`` and the HTTP status it justifies.
+
+    Order: the exception's own ``status_code``, its type name, a mapping's
+    ``leading_phrases``, a status stated in the message (only when the
+    exception carries no status of its own), then the other message phrases. The
+    mapping's status is reported only when the own status, the type or a stated
+    status selects it, never from a phrase alone.
+    """
+    own_status = _own_status(exc)
+    if own_status is not None:
+        for mapping in config.mappings:
+            if str(own_status) in mapping.string_patterns:
+                return mapping, mapping.status_code
+    exc_type_name = type(exc).__name__
+    for mapping in config.mappings:
+        if exc_type_name in mapping.sdk_patterns:
+            return mapping, mapping.status_code
+    message = str(exc).lower()
+    for mapping in config.mappings:
+        if any(phrase.lower() in message for phrase in mapping.leading_phrases):
+            return mapping, None
+    for mapping in config.mappings:
+        if own_status is None and _matches_status(exc, mapping):
+            return mapping, mapping.status_code
+    for mapping in config.mappings:
+        if _matches_mapping(exc, mapping):
+            return mapping, None
+    return None, None
 
 
 def _extract_context(message: str, extractions: list[ContextExtraction]) -> dict[str, str]:
@@ -436,6 +512,30 @@ def _create_kernel_error_safely(
         )
 
 
+def _carry_metadata(kernel_error: LLMError, exc: Exception, mapped_status: int | None) -> None:
+    """Set ``status_code`` / ``retry_after`` on the translated error.
+
+    Values the raised exception itself carries win; otherwise the mapping's
+    status stands (and ``retry_after`` keeps what the message parse gave).
+
+    Contract: error-hierarchy:Translation:MUST:4
+    """
+    status = _own_status(exc)
+    if status is None:
+        status = mapped_status
+    if status is not None:
+        kernel_error.status_code = status
+
+    retry_after = getattr(exc, "retry_after", None)
+    if (
+        not isinstance(retry_after, bool)
+        and isinstance(retry_after, (int, float))
+        and math.isfinite(retry_after)
+        and retry_after >= 0
+    ):
+        kernel_error.retry_after = float(retry_after)
+
+
 def translate_sdk_error(
     exc: Exception,
     config: ErrorConfig,
@@ -472,54 +572,51 @@ def translate_sdk_error(
     safe_message = diagnostic_error_message(original_message)
     retry_after: float | None = None
 
-    # Try each mapping in order
-    for mapping in config.mappings:
-        if _matches_mapping(exc, mapping):
-            # Get the kernel error class
-            error_class = KERNEL_ERROR_MAP.get(mapping.kernel_error, ProviderUnavailableError)
+    mapping, mapped_status = _find_mapping(exc, config)
+    if mapping is not None:
+        error_class = KERNEL_ERROR_MAP.get(mapping.kernel_error, ProviderUnavailableError)
 
-            # Extract retry_after if configured
-            if mapping.extract_retry_after:
-                retry_after = _extract_retry_after(original_message)
+        if mapping.extract_retry_after:
+            retry_after = _extract_retry_after(original_message)
 
-            # Extract context from message (use original for pattern matching)
-            context = _extract_context(original_message, mapping.context_extraction)
-            # P0 Fix (C3): Redact extracted context values - they come from the
-            # original (unredacted) message and may contain secrets like tokens.
-            context = {k: diagnostic_error_message(v) for k, v in context.items()}
-            # Use redacted message for output, append context
-            message = safe_message + _format_context_suffix(context)
+        # Extract context from message (use original for pattern matching)
+        context = _extract_context(original_message, mapping.context_extraction)
+        # P0 Fix (C3): Redact extracted context values - they come from the
+        # original (unredacted) message and may contain secrets like tokens.
+        context = {k: diagnostic_error_message(v) for k, v in context.items()}
+        # Use redacted message for output, append context
+        message = safe_message + _format_context_suffix(context)
 
-            # Create kernel error with constructor safety.
-            # Different kernel error classes have varying constructor signatures.
-            # Try with retry_after first, fall back without if TypeError.
-            kernel_error = _create_kernel_error_safely(
-                error_class,
-                message,
-                provider=provider,
-                model=model,
-                retryable=mapping.retryable,
-                retry_after=retry_after,
-            )
-            kernel_error.__cause__ = exc
+        # Different kernel error classes have varying constructor signatures.
+        # Try with retry_after first, fall back without if TypeError.
+        kernel_error = _create_kernel_error_safely(
+            error_class,
+            message,
+            provider=provider,
+            model=model,
+            retryable=mapping.retryable,
+            retry_after=retry_after,
+        )
+        kernel_error.__cause__ = exc
+        _carry_metadata(kernel_error, exc, mapped_status)
 
-            # Mark overloaded errors so _calculate_retry_delay can apply the
-            # overloaded_delay_multiplier. Sentinel value > 1.0; actual multiplier
-            # is config.overloaded_delay_multiplier in RetryPolicy.
-            if mapping.overloaded:
-                kernel_error.delay_multiplier = _OVERLOADED_SENTINEL
+        # Mark overloaded errors so _calculate_retry_delay can apply the
+        # overloaded_delay_multiplier. Sentinel value > 1.0; actual multiplier
+        # is config.overloaded_delay_multiplier in RetryPolicy.
+        if mapping.overloaded:
+            kernel_error.delay_multiplier = _OVERLOADED_SENTINEL
 
-            # Log translation with sanitized type name (security)
-            sanitized_type = type(exc).__name__
-            logger.debug(
-                "[ERROR_TRANSLATION] %s -> %s (retryable=%s, context=%s)",
-                sanitized_type,
-                kernel_error.__class__.__name__,
-                kernel_error.retryable,
-                context if context else "none",
-            )
+        # Log translation with sanitized type name (security)
+        sanitized_type = type(exc).__name__
+        logger.debug(
+            "[ERROR_TRANSLATION] %s -> %s (retryable=%s, context=%s)",
+            sanitized_type,
+            kernel_error.__class__.__name__,
+            kernel_error.retryable,
+            context if context else "none",
+        )
 
-            return kernel_error
+        return kernel_error
 
     # No mapping matched - use default with constructor safety
     # Use redacted message for output
@@ -533,6 +630,7 @@ def translate_sdk_error(
         retry_after=None,
     )
     kernel_error.__cause__ = exc
+    _carry_metadata(kernel_error, exc, None)
 
     # Log default translation with sanitized type name
     logger.debug(

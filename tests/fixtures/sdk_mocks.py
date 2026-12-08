@@ -24,7 +24,7 @@ from uuid import UUID, uuid4
 class SessionEventType(Enum):
     """Mock of SDK SessionEventType enum.
 
-    Member set tracks the real SDK ``copilot.generated.session_events.SessionEventType``
+    Member set tracks the real SDK ``copilot.session_events.SessionEventType``
     (verified 2026-05-12: 77 members; legacy underscore names like
     ``MESSAGE_COMPLETE`` / ``TOOL_USE_COMPLETE`` / ``USAGE_UPDATE`` were
     REMOVED in v0.3.0). The mock intentionally stubs only the subset the
@@ -86,7 +86,13 @@ class SessionEventData:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
     tool_requests: list[dict[str, Any]] | None = None
+
+    # assistant.usage billing fields (SDK AssistantUsageData)
+    ai_credits_status: str | None = None
+    copilot_usage: Any | None = None
+    cost: float | None = None
 
     # P2-8: Missing fields from real SDK
     ephemeral: bool = False  # Whether message is ephemeral (thinking/reasoning)
@@ -97,7 +103,7 @@ class SessionEventData:
 class SessionEvent:
     """Mock of SDK SessionEvent matching production shape.
 
-    Reference: copilot-sdk/python/copilot/generated/session_events.py:2697
+    Reference: copilot/session_events.py (SDK public event module)
     """
 
     type: SessionEventType
@@ -191,16 +197,20 @@ class MockSDKSession:
         agent_mode: Any | None = None,
         request_headers: dict[str, str] | None = None,
         display_prompt: str | None = None,
+        client_turn_id: str | None = None,
         response_schema: Any | None = None,
+        max_tool_turns: int | None = None,
     ) -> str:
         """Send message and trigger events via handlers.
 
-        Signature mirrors the live SDK ``CopilotSession.send`` (v1.0.15):
+        Signature mirrors the live SDK ``CopilotSession.send`` (v2.0.6):
         ``source``, ``mode``, ``agent_mode``, ``request_headers``,
-        ``display_prompt``, and ``response_schema`` are accepted so tests that
-        exercise the full call surface do not silently lose data.
-        ``display_prompt`` was added in b10; ``source`` and ``response_schema``
-        in v1.0.15.
+        ``display_prompt``, ``client_turn_id``, ``response_schema``, and
+        ``max_tool_turns`` are
+        accepted so tests that exercise the full call surface do not silently
+        lose data. ``display_prompt`` was added in b10; ``source`` and
+        ``response_schema`` in v1.0.15; ``client_turn_id`` in v1.0.35;
+        ``max_tool_turns`` in v2.0.
 
         SDK v0.2.0 API: send(prompt, attachments=...) replaces send({"prompt": ...})
 
@@ -369,13 +379,17 @@ class MockSDKSessionWithError(MockSDKSession):
         agent_mode: Any | None = None,
         request_headers: dict[str, str] | None = None,
         display_prompt: str | None = None,
+        client_turn_id: str | None = None,
         response_schema: Any | None = None,
+        max_tool_turns: int | None = None,
     ) -> str:
         """Send message but raise error after some events.
 
-        Signature mirrors the live SDK ``CopilotSession.send`` (v1.0.15);
+        Signature mirrors the live SDK ``CopilotSession.send`` (v2.0.6);
         ``source`` / ``mode`` / ``agent_mode`` / ``request_headers`` /
-        ``display_prompt`` / ``response_schema`` are accepted but unused by
+        ``display_prompt`` / ``client_turn_id`` / ``response_schema`` /
+        ``max_tool_turns`` are
+        accepted but unused by
         this fault injector, included so error-path tests can pass the full
         kwarg set.
 
@@ -484,7 +498,7 @@ class MockCopilotClientWrapper:
         session_class: type[MockSDKSession] = MockSDKSession,
         raise_on_send: Exception | None = None,
         raise_on_session: Exception | None = None,
-        model_list: list[dict[str, Any]] | None = None,
+        model_list: list[Any] | None = None,
         **session_kwargs: Any,
     ) -> None:
         """Initialize mock client wrapper.
@@ -580,7 +594,7 @@ class MockCopilotClientWrapper:
             # Always disconnect (matches production behavior)
             await self._session.disconnect()
 
-    async def list_models(self) -> list[dict[str, Any]]:
+    async def list_models(self) -> list[Any]:
         """Return configured model list or default.
 
         Matches CopilotClientWrapper.list_models() behavior.

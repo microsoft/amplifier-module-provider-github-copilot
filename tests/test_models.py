@@ -64,22 +64,34 @@ class MockModelCapabilities:
 class MockModelBillingTokenPricesLongContext:
     """Mock SDK ModelBillingTokenPricesLongContext.
 
-    ``context_max`` is the long-context-tier prompt budget (max_prompt_tokens).
+    ``max_prompt_tokens`` is the long-context-tier prompt budget.
     """
 
-    context_max: int | None = None
+    max_prompt_tokens: int | None = None
+    input_price: float | None = None
+    output_price: float | None = None
+    cache_read_price: float | None = None
+    cache_write_price: float | None = None
+    cache_write1_h_price: float | None = None
 
 
 @dataclass
 class MockModelBillingTokenPrices:
     """Mock SDK ModelBillingTokenPrices.
 
-    ``context_max`` is the default-tier prompt budget (max_prompt_tokens);
+    ``max_prompt_tokens`` is the default-tier prompt budget;
     ``long_context`` carries the long-tier prompt budget when the model is tiered.
+    Prices are AI credits per ``batch_size`` tokens.
     """
 
-    context_max: int | None = None
+    max_prompt_tokens: int | None = None
     long_context: MockModelBillingTokenPricesLongContext | None = None
+    batch_size: int | None = None
+    input_price: float | None = None
+    output_price: float | None = None
+    cache_read_price: float | None = None
+    cache_write_price: float | None = None
+    cache_write1_h_price: float | None = None
 
 
 @dataclass
@@ -139,13 +151,13 @@ def make_sdk_model_info(
         billing = MockModelBilling(token_prices=None)
     elif billing_context_max is not None or billing_long_context_max is not None:
         long_context = (
-            MockModelBillingTokenPricesLongContext(context_max=billing_long_context_max)
+            MockModelBillingTokenPricesLongContext(max_prompt_tokens=billing_long_context_max)
             if billing_long_context_max is not None
             else None
         )
         billing = MockModelBilling(
             token_prices=MockModelBillingTokenPrices(
-                context_max=billing_context_max,
+                max_prompt_tokens=billing_context_max,
                 long_context=long_context,
             )
         )
@@ -339,8 +351,8 @@ class TestBillingTierWindows:
     """sdk_model_to_copilot_model derives per-tier prompt budgets from billing.
 
     The SDK exposes prompt budgets (max_prompt_tokens) per tier on
-    ``billing.token_prices.context_max`` (default) and
-    ``billing.token_prices.long_context.context_max`` (long). These are the
+    ``billing.token_prices.max_prompt_tokens`` (default) and
+    ``billing.token_prices.long_context.max_prompt_tokens`` (long). These are the
     numbers compaction must use; ``context_window`` (the 1M display ceiling)
     is NOT a budget. Mirrors live SDK shapes for opus-4.8 / opus-4.5 / mai.
     """
@@ -464,6 +476,210 @@ class TestBillingTierWindows:
             result = self._translate(sdk_model)
             assert result.context_window_default > 0
             assert result.context_window_long > 0
+
+
+class TestCatalogPricing:
+    """SDK ``billing.token_prices`` becomes USD-per-million list prices.
+
+    SDK prices are AI credits per ``batch_size`` tokens; 1 credit = $0.01.
+    Contract: sdk-boundary:ModelDiscovery:MUST:7
+    """
+
+    @staticmethod
+    def _model(token_prices: MockModelBillingTokenPrices | None) -> Any:
+        model = make_sdk_model_info(model_id="priced")
+        model.billing = MockModelBilling(token_prices=token_prices)
+        return model
+
+    @staticmethod
+    def _prices(**overrides: Any) -> MockModelBillingTokenPrices:
+        values: dict[str, Any] = {
+            "batch_size": 1_000_000,
+            "input_price": 200.0,
+            "output_price": 1000.0,
+            "cache_read_price": 10.0,
+            "cache_write_price": 250.0,
+            "cache_write1_h_price": 400.0,
+            "max_prompt_tokens": 200_000,
+        }
+        values.update(overrides)
+        return MockModelBillingTokenPrices(**values)
+
+    def test_single_rate_model(self) -> None:
+        from decimal import Decimal
+
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        pricing = sdk_model_to_copilot_model(self._model(self._prices())).pricing
+
+        assert pricing is not None
+        assert pricing.long_context is None
+        assert pricing.standard.input == Decimal("2")
+        assert pricing.standard.output == Decimal("10")
+        assert pricing.standard.cache_read == Decimal("0.1")
+        assert pricing.standard.cache_write_5m == Decimal("2.5")
+        assert pricing.standard.cache_write_1h == Decimal("4")
+
+    def test_rates_scale_with_batch_size(self) -> None:
+        from decimal import Decimal
+
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        # 200 credits per 500k tokens = $2 per 500k = $4 per million.
+        pricing = sdk_model_to_copilot_model(self._model(self._prices(batch_size=500_000))).pricing
+
+        assert pricing is not None
+        assert pricing.standard.input == Decimal("4")
+        assert pricing.standard.output == Decimal("20")
+
+    def test_long_context_with_same_rates_is_not_a_tier(self) -> None:
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        same = MockModelBillingTokenPricesLongContext(
+            max_prompt_tokens=936_000,
+            input_price=200.0,
+            output_price=1000.0,
+            cache_read_price=10.0,
+            cache_write_price=250.0,
+            cache_write1_h_price=400.0,
+        )
+        pricing = sdk_model_to_copilot_model(self._model(self._prices(long_context=same))).pricing
+
+        assert pricing is not None
+        assert pricing.long_context is None
+
+    def test_tier_uses_default_prompt_budget_as_threshold(self) -> None:
+        from decimal import Decimal
+
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        longer = MockModelBillingTokenPricesLongContext(
+            max_prompt_tokens=936_000,
+            input_price=400.0,
+            output_price=1500.0,
+            cache_read_price=20.0,
+            cache_write_price=500.0,
+            cache_write1_h_price=800.0,
+        )
+        pricing = sdk_model_to_copilot_model(self._model(self._prices(long_context=longer))).pricing
+
+        assert pricing is not None
+        assert pricing.threshold_tokens == 200_000
+        assert pricing.long_context is not None
+        assert pricing.long_context.input == Decimal("4")
+        assert pricing.long_context.output == Decimal("15")
+
+    def test_absent_one_hour_price_reuses_cache_write_price(self) -> None:
+        from decimal import Decimal
+
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        pricing = sdk_model_to_copilot_model(
+            self._model(self._prices(cache_write1_h_price=None))
+        ).pricing
+
+        assert pricing is not None
+        assert pricing.standard.cache_write_1h == Decimal("2.5")
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"batch_size": None},
+            {"cache_read_price": None},
+            {"max_prompt_tokens": None, "long_context": "differs"},
+        ],
+        ids=["no-batch-size", "partial-prices", "tier-without-threshold"],
+    )
+    def test_incomplete_prices_are_unknown(self, overrides: dict[str, Any]) -> None:
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        if overrides.get("long_context") == "differs":
+            overrides = {
+                **overrides,
+                "long_context": MockModelBillingTokenPricesLongContext(
+                    input_price=400.0,
+                    output_price=1500.0,
+                    cache_read_price=20.0,
+                    cache_write_price=500.0,
+                ),
+            }
+
+        assert sdk_model_to_copilot_model(self._model(self._prices(**overrides))).pricing is None
+
+    def test_no_token_prices_is_unknown(self) -> None:
+        # ``auto`` shape: billing present, token_prices None.
+        from amplifier_module_provider_github_copilot.models import sdk_model_to_copilot_model
+
+        assert sdk_model_to_copilot_model(self._model(None)).pricing is None
+        assert sdk_model_to_copilot_model(make_sdk_model_info()).pricing is None
+
+    def test_amplifier_model_exposes_both_price_fields(self) -> None:
+        from amplifier_module_provider_github_copilot.models import (
+            copilot_model_to_amplifier_model,
+            sdk_model_to_copilot_model,
+        )
+
+        info = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(self._model(self._prices()))
+        )
+
+        assert info.pricing_details == {
+            "version": 1,
+            "kind": "fixed",
+            "currency": "USD",
+            "unit": "per_million_tokens",
+            "basis": "standard_global",
+            "modifiers": {},
+            "rates": {
+                "input": "2",
+                "output": "10",
+                "cache_read": "0.1",
+                "cache_write_5m": "2.5",
+                "cache_write_1h": "4",
+            },
+        }
+        core = getattr(info, "pricing", None)
+        if "pricing" in type(info).model_fields:
+            assert core is not None
+            assert core.input_per_million == 2.0
+            assert core.cache_write_per_million == 2.5
+
+    def test_tiered_model_leaves_core_pricing_unset(self) -> None:
+        from amplifier_module_provider_github_copilot.models import (
+            copilot_model_to_amplifier_model,
+            sdk_model_to_copilot_model,
+        )
+
+        longer = MockModelBillingTokenPricesLongContext(
+            max_prompt_tokens=936_000,
+            input_price=400.0,
+            output_price=1500.0,
+            cache_read_price=20.0,
+            cache_write_price=500.0,
+        )
+        info = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(self._model(self._prices(long_context=longer)))
+        )
+
+        details = info.pricing_details
+        assert details is not None
+        assert details["kind"] == "tiered"
+        assert details["threshold_tokens"] == 200_000
+        assert details["tiers"][0]["up_to"] == 200_000
+        assert details["tiers"][1]["above"] == 200_000
+        assert details["tiers"][1]["rates"]["input"] == "4"
+        assert getattr(info, "pricing", None) is None
+
+    def test_unpriced_model_has_no_price_fields(self) -> None:
+        from amplifier_module_provider_github_copilot.models import (
+            copilot_model_to_amplifier_model,
+            sdk_model_to_copilot_model,
+        )
+
+        info = copilot_model_to_amplifier_model(sdk_model_to_copilot_model(self._model(None)))
+
+        assert info.pricing_details is None
+        assert getattr(info, "pricing", None) is None
 
 
 class TestResolveEffectiveWindow:

@@ -47,7 +47,7 @@ def main() -> None:
         "source_wheel_installed_sha256": hashes,
         "dependencies": {
             name: importlib.metadata.version(name)
-            for name in ("github-copilot-sdk", "amplifier-core", "pytest")
+            for name in ("microsoft-copilot-sdk", "amplifier-core", "pytest")
         },
     }
     output.write_text(json.dumps(report, indent=2) + "\n")

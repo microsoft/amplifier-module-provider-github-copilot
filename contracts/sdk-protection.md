@@ -1,13 +1,14 @@
 # Contract: SDK Protection
 
 ## Version
-- **Current:** 1.1
+- **Current:** 1.2
 - **Module Reference:** amplifier_module_provider_github_copilot/sdk_adapter/tool_capture.py, __init__.py, client.py
 - **Config Reference:** amplifier_module_provider_github_copilot/config/sdk_protection.yaml
 - **Status:** Defensive Enhancement
 - **Created:** 2026-03-21 — Defense-in-depth layer for SDK interaction
 - **Updated:** 2026-03-31 — Added Subprocess Management Invariants (MUST-5,6,7)
 - **Updated:** 2026-09-06 — Added MUST-8: bound client stop and emit-task drain
+- **Updated:** 2026-12-05 — MUST-5: the prewarm task is owned per mount, not in a shared slot
 
 ---
 
@@ -81,7 +82,7 @@ When `sdk.prewarm_subprocess` is true, the provider MUST track the prewarm async
 
 **Rationale:** Without task tracking, repeated mount/unmount (e.g., during testing or hot-reload) leaks Copilot subprocesses. Each subprocess consumes ~100MB memory and holds authentication state.
 
-**Implementation:** Store task reference in module-level variable, cancel in cleanup function.
+**Implementation:** Each mount keeps its own task reference and cancels exactly that task in its cleanup function (and on mount failure). A shared slot would let one mount's cleanup cancel another's prewarm and orphan its own.
 
 ### MUST-6: Guard Re-initialization After Stop
 

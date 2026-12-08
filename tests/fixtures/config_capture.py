@@ -27,7 +27,7 @@ class ConfigCapturingMock:
             pass
 
         config = mock_client.captured_configs[0]
-        assert config["available_tools"] == []  # Contract v1.2: always set
+        assert config["tools"]["available_tools"] == []  # always set
     """
 
     def __init__(self) -> None:

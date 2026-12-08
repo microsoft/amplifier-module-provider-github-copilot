@@ -94,7 +94,7 @@ class EventRouter:
         queue: asyncio.Queue[Any],
         idle_event: asyncio.Event,
         error_holder: list[Exception],
-        usage_holder: list[dict[str, int | None]],
+        usage_holder: list[dict[str, Any]],
         capture_handler: ToolCaptureHandler,
         ttft_state: dict[str, Any],
         ttft_threshold_ms: int,
@@ -166,12 +166,14 @@ class EventRouter:
 
         # 1. Capture usage immediately to avoid race condition
         # SDK sends assistant.usage AFTER session.idle in some cases
-        # Contract: streaming-contract:usage:MUST:1
+        # Contract: streaming-contract:usage:MUST:1, MUST:7 (every payload is kept)
         if is_usage:
             usage_data = extract_usage_data(sdk_event)
             if usage_data:  # pragma: no branch — usage events always have data
-                self._usage.clear()
                 self._usage.append(usage_data)
+            # The holder is the only owner of usage: a queued copy would replace
+            # the merged total when the queue is drained after it.
+            return
 
         # 2. Idle detection
         if is_idle:
@@ -246,18 +248,21 @@ class EventRouter:
         if isinstance(sdk_event, dict):
             typed_evt = cast(dict[str, Any], sdk_event)
             data = typed_evt.get("data")
-        else:  # pragma: no cover — SDK uses dict events; object fallback defensive
+        else:  # the SDK delivers a SessionEvent object; dicts come from recorded payloads
             data = getattr(sdk_event, "data", None)
 
         error_msg: str
+        status_code: Any = None
         if data is None:
             error_msg = sdk_event_str
         elif isinstance(data, dict):
             typed_data = cast(dict[str, Any], data)
             msg_val = typed_data.get("message")
             error_msg = str(msg_val) if msg_val is not None else sdk_event_str
-        else:  # pragma: no cover — SDK sends dict data; object fallback defensive
+            status_code = typed_data.get("status_code")
+        else:  # SessionErrorData object (status_code, error_code)
             error_msg = str(getattr(data, "message", sdk_event_str))
+            status_code = getattr(data, "status_code", None)
 
         # H-1 Fix: Redact sensitive data before storing in error_holder
         # Contract: behaviors:Logging:MUST:4,7,8,9,10
@@ -267,13 +272,14 @@ class EventRouter:
             from .error_translation import load_error_config, translate_sdk_error
             from .security_redaction import image_error_scope
 
+            raw = Exception(error_msg)
+            raw.status_code = status_code  # type: ignore[attr-defined]
             with image_error_scope(True):
-                err = translate_sdk_error(
-                    Exception(error_msg), load_error_config(), model=self._model,
-                )
+                err = translate_sdk_error(raw, load_error_config(), model=self._model)
         else:
             safe_error_msg = redact_sensitive_text(error_msg)
             err = Exception(f"Session error: {safe_error_msg}")
+            err.status_code = status_code  # type: ignore[attr-defined]
         self._errors.append(err)
         self._idle.set()
 

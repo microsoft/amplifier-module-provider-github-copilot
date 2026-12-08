@@ -22,6 +22,7 @@ Coverage Targets (provider.py):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -193,7 +194,9 @@ class TestRetryWithEventualSuccess:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt_count
                 attempt_count += 1
@@ -254,7 +257,9 @@ class TestRetryWithEventualSuccess:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt_count
                 attempt_count += 1
@@ -740,7 +745,9 @@ class TestQueueFullHandling:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 self.last_prompt = prompt
                 for event in flood_events:
@@ -810,7 +817,9 @@ class TestFakeToolDetectionRetry:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal correction_attempt
                 correction_attempt += 1
@@ -879,7 +888,9 @@ class TestFakeToolDetectionRetry:
                 agent_mode: object | None = None,
                 request_headers: dict[str, str] | None = None,
                 display_prompt: str | None = None,
+                client_turn_id: str | None = None,
                 response_schema: object | None = None,
+                max_tool_turns: int | None = None,
             ) -> str:
                 nonlocal attempt
                 attempt += 1
@@ -1185,3 +1196,148 @@ class TestE2EToolCaptureHappyPath:
         assert response.tool_calls is not None  # narrowed for pyright
         assert len(response.tool_calls) == 1
         assert response.tool_calls[0].name == "write_file"
+
+
+# =============================================================================
+# First-completion model metadata
+# Contract: provider-protocol:complete:MUST:20
+# =============================================================================
+
+
+class TestFirstCompletionWarmsModelMetadata:
+    """get_info() reports per-model limits only after the first completion."""
+
+    @staticmethod
+    def _provider(client: MockCopilotClientWrapper) -> Any:
+        from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
+
+        return GitHubCopilotProvider(
+            client=client,  # type: ignore[arg-type]
+            config={"default_model": "claude-haiku-5.5"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_first_complete_fills_per_model_limits(self) -> None:
+        from tests.test_models import make_sdk_model_info
+
+        haiku = make_sdk_model_info(
+            model_id="claude-haiku-5.5",
+            context_window=1_000_000,
+            max_prompt_tokens=936_000,
+            billing_context_max=100_000,
+            billing_long_context_max=936_000,
+        )
+        client = MockCopilotClientWrapper(events=[text_delta_event("ok")], model_list=[haiku])
+        provider = self._provider(client)
+
+        before = provider.get_info().defaults
+        await provider.complete(_create_mock_request("claude-haiku-5.5"))
+        after = provider.get_info().defaults
+
+        assert before["context_window"] == 128_000
+        assert after["context_window"] == 100_000
+        assert after["max_output_tokens"] == 64_000
+
+    @pytest.mark.asyncio
+    async def test_first_call_effort_is_gated_by_the_freshly_loaded_catalog(self) -> None:
+        from tests.test_models import make_sdk_model_info
+
+        plain = make_sdk_model_info(model_id="claude-haiku-5.5", supports_reasoning_effort=False)
+        client = MockCopilotClientWrapper(events=[text_delta_event("ok")], model_list=[plain])
+        provider = self._provider(client)
+        request = _create_mock_request("claude-haiku-5.5")
+        request.reasoning_effort = "medium"
+
+        await provider.complete(request)
+
+        assert client.last_reasoning_effort is None
+
+    @pytest.mark.asyncio
+    async def test_catalog_failure_does_not_fail_the_completion(self) -> None:
+        class UnavailableCatalog(MockCopilotClientWrapper):
+            calls = 0
+
+            async def list_models(self) -> list[Any]:
+                type(self).calls += 1
+                raise RuntimeError("catalog unavailable")
+
+        provider = self._provider(UnavailableCatalog(events=[text_delta_event("ok")]))
+
+        for _ in range(2):
+            response = await provider.complete(_create_mock_request("claude-haiku-5.5"))
+            assert len(response.content) > 0
+
+        assert provider.get_info().defaults["context_window"] == 128_000
+        assert UnavailableCatalog.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_stalled_catalog_is_bounded_by_the_completion_timeout(self) -> None:
+        class StalledCatalog(MockCopilotClientWrapper):
+            async def list_models(self) -> list[Any]:
+                await asyncio.sleep(3600)
+                return []
+
+        provider = self._provider(StalledCatalog(events=[text_delta_event("ok")]))
+
+        response = await asyncio.wait_for(
+            provider.complete(_create_mock_request("claude-haiku-5.5"), _timeout_seconds=0.05),
+            timeout=5,
+        )
+
+        assert len(response.content) > 0
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_warm_aborts_and_allows_a_retry(self) -> None:
+        from amplifier_module_provider_github_copilot.error_translation import AbortError
+
+        class SlowCatalog(MockCopilotClientWrapper):
+            started = asyncio.Event()
+
+            async def list_models(self) -> list[Any]:
+                self.started.set()
+                await asyncio.sleep(3600)
+                return []
+
+        client = SlowCatalog(events=[text_delta_event("ok")])
+        provider = self._provider(client)
+
+        task = asyncio.create_task(provider.complete(_create_mock_request("claude-haiku-5.5")))
+        # Bounded: if the warm never starts, fail instead of hanging the suite.
+        await asyncio.wait_for(client.started.wait(), timeout=5)
+        task.cancel()
+
+        with pytest.raises(AbortError):
+            await asyncio.wait_for(task, timeout=5)
+        assert provider._model_metadata_attempted is False
+
+
+@pytest.mark.asyncio
+async def test_missing_error_config_fails_before_any_sdk_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A missing errors.yaml raises in preflight; the SDK callback path never sees it.
+
+    The router loads the error config inside an SDK callback whose exceptions the
+    SDK swallows, so a late failure would hang the request instead of raising.
+
+    Contract: error-hierarchy:config:MUST:5
+    """
+    import importlib.resources
+
+    from amplifier_module_provider_github_copilot import error_translation
+    from amplifier_module_provider_github_copilot.error_translation import ConfigurationError
+    from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
+
+    def no_resources(*_: Any, **__: Any) -> Any:
+        raise ModuleNotFoundError("no resources")
+
+    error_translation._load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(importlib.resources, "files", no_resources)
+    monkeypatch.setattr(error_translation, "__file__", str(tmp_path / "error_translation.py"))
+    try:
+        client = MockCopilotClientWrapper(events=[text_delta_event("ok")])
+        provider = GitHubCopilotProvider(client=client)  # type: ignore[arg-type]
+        with pytest.raises(ConfigurationError, match="Error config not found"):
+            await asyncio.wait_for(provider.complete(_create_mock_request()), timeout=5)
+    finally:
+        error_translation._load_error_config_cached.cache_clear()  # pyright: ignore[reportPrivateUsage]

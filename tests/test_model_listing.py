@@ -200,6 +200,7 @@ async def test_missing_limits_do_not_become_fabricated_catalog_values(
     assert auto.id == "auto"
     assert auto.context_window == 0
     assert auto.max_output_tokens == 0
+    assert auto.capabilities is not None
     assert "vision" not in auto.capabilities
     assert "thinking" not in auto.capabilities
     assert auto.capabilities == []
@@ -225,6 +226,7 @@ async def test_catalog_does_not_infer_missing_output_from_prompt_budget(
     info = (await provider.list_models())[0]
     assert info.context_window == 168000
     assert info.max_output_tokens == 0
+    assert info.capabilities is not None
     assert not any(c.startswith("long=") for c in info.capabilities)
 
 
@@ -257,8 +259,9 @@ async def test_real_sdk_serialization_and_deserialization_without_launch(
         + [{"id": "auto", "name": "Auto"}]
     }
     request = AsyncMock(side_effect=lambda *a, **k: deepcopy(payload))
+    rpc_client: Any = SimpleNamespace(request=request)
     sdk = SimpleNamespace(
-        rpc=ServerRpc(SimpleNamespace(request=request)),
+        rpc=ServerRpc(rpc_client),
         stop=AsyncMock(),
         start=AsyncMock(),
         list_models=AsyncMock(side_effect=AssertionError("cached convenience path")),
@@ -274,14 +277,16 @@ async def test_real_sdk_serialization_and_deserialization_without_launch(
     assert auto.capabilities == []
     fixed = next(m for m in all_models if m.id == "gpt-6-astra")
     assert fixed.max_output_tokens == 64000
+    assert fixed.defaults is not None
+    assert fixed.capabilities is not None
     assert fixed.defaults["supported_reasoning_efforts"] == ["low", "high"]
     assert "vision" in fixed.capabilities
     assert "tools" in fixed.capabilities
     fixed.defaults["supported_reasoning_efforts"].clear()
     refreshed = await provider.list_models()
-    assert next(m for m in refreshed if m.id == fixed.id).defaults[
-        "supported_reasoning_efforts"
-    ] == ["low", "high"]
+    refreshed_defaults = next(m for m in refreshed if m.id == fixed.id).defaults
+    assert refreshed_defaults is not None
+    assert refreshed_defaults["supported_reasoning_efforts"] == ["low", "high"]
     # No filter, account, token or invented pagination params sent to the SDK.
     assert request.await_count == 3
     assert all(c.args == ("models.list", {}) and c.kwargs == {} for c in request.await_args_list)

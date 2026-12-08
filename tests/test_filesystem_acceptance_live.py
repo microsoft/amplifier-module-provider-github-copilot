@@ -132,7 +132,7 @@ async def test_live_two_call_session_redirects_sdk_files_and_preserves_legacy_pa
     pre_copilot = _relative_set(home_dot_copilot)
     pre_amplifier = _relative_set(home_dot_amplifier)
 
-    from amplifier_core import ChatResponse
+    from amplifier_core import ChatRequest, ChatResponse, Message
     from amplifier_core.llm_errors import ConfigurationError, ProviderUnavailableError  # noqa: F401
 
     from amplifier_module_provider_github_copilot._identity import PROVIDER_ID
@@ -171,11 +171,8 @@ async def test_live_two_call_session_redirects_sdk_files_and_preserves_legacy_pa
         # complete() specifically so the SDK streaming + token-write paths are
         # exercised, materialising files under provider_home.
         async def _one_call(prompt: str) -> None:
-            request = {
-                "messages": [{"role": "user", "content": prompt}],
-                "model": model_id,
-            }
-            response = await p.complete(request, model=model_id)  # type: ignore[arg-type]
+            request = ChatRequest(model=model_id, messages=[Message(role="user", content=prompt)])
+            response = await p.complete(request)
             # A4: Behavioral assertion — ChatResponse with non-empty content.
             assert isinstance(response, ChatResponse), (
                 f"complete() MUST return ChatResponse; got {type(response).__name__}"

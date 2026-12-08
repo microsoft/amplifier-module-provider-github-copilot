@@ -76,11 +76,11 @@ class TestOnPermissionRequestHandler:
             pass
 
         # Verify on_permission_request is wired to deny_permission_request
-        assert "on_permission_request" in captured_kwargs, (
-            "session() must pass on_permission_request to create_session"
+        assert "on_request" in captured_kwargs["permissions"], (
+            "session() must pass permissions.on_request to create_session"
         )
-        assert captured_kwargs["on_permission_request"] is deny_permission_request, (
-            "on_permission_request must be bound to deny_permission_request"
+        assert captured_kwargs["permissions"]["on_request"] is deny_permission_request, (
+            "permissions.on_request must be bound to deny_permission_request"
         )
 
 

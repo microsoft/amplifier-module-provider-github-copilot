@@ -63,8 +63,12 @@ class TestDenyHookMandatoryClient:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         assert "hooks" in kwargs, "Session config must always include 'hooks'"
-        assert "on_pre_tool_use" in kwargs["hooks"], "'hooks' must include 'on_pre_tool_use'"
-        assert callable(kwargs["hooks"]["on_pre_tool_use"]), "deny hook must be callable"
+        assert "on_pre_tool_use" in kwargs["hooks"]["handlers"], (
+            "'hooks.handlers' must include 'on_pre_tool_use'"
+        )
+        assert callable(kwargs["hooks"]["handlers"]["on_pre_tool_use"]), (
+            "deny hook must be callable"
+        )
 
     @pytest.mark.asyncio
     async def test_deny_hook_present_without_tools(self) -> None:
@@ -79,7 +83,7 @@ class TestDenyHookMandatoryClient:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         assert "hooks" in kwargs, "hooks must be set even with no model or tools"
-        assert "on_pre_tool_use" in kwargs["hooks"]
+        assert "on_pre_tool_use" in kwargs["hooks"]["handlers"]
 
     @pytest.mark.asyncio
     async def test_deny_hook_present_with_tools(self) -> None:
@@ -95,7 +99,7 @@ class TestDenyHookMandatoryClient:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         assert "hooks" in kwargs, "hooks must be set even when tools are forwarded"
-        assert "on_pre_tool_use" in kwargs["hooks"]
+        assert "on_pre_tool_use" in kwargs["hooks"]["handlers"]
 
     @pytest.mark.asyncio
     async def test_deny_hook_denies_any_tool(self) -> None:
@@ -108,7 +112,9 @@ class TestDenyHookMandatoryClient:
         async with wrapper.session(model="gpt-4"):
             pass
 
-        deny_hook = mock_sdk_client.create_session.call_args.kwargs["hooks"]["on_pre_tool_use"]
+        deny_hook = mock_sdk_client.create_session.call_args.kwargs["hooks"]["handlers"][
+            "on_pre_tool_use"
+        ]
 
         for tool_name in ("bash", "read_file", "write_file", "list_agents", "my_custom_tool"):
             result = deny_hook({"toolName": tool_name}, None)
@@ -127,7 +133,9 @@ class TestDenyHookMandatoryClient:
         async with wrapper.session(model="gpt-4"):
             pass
 
-        deny_hook = mock_sdk_client.create_session.call_args.kwargs["hooks"]["on_pre_tool_use"]
+        deny_hook = mock_sdk_client.create_session.call_args.kwargs["hooks"]["handlers"][
+            "on_pre_tool_use"
+        ]
         result = deny_hook({"toolName": "anything"}, None)
 
         # Output suppression prevents denial reason from teaching model that tools are blocked

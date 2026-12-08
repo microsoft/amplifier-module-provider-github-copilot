@@ -273,8 +273,8 @@ async def sdk_client(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[
     Fails if SDK not installed or no token available.
     Policy: Tests run and fail, never skip.
 
-    SDK v1.0.0b10: uses direct CopilotClient keyword arguments.
-    on_permission_request moves to create_session().
+    SDK 2.x: uses grouped CopilotClient and create_session options; the
+    permission handler is passed to create_session().
 
     Parity with production wiring (sdk_adapter/client.py):
       * env is built via scrub_sdk_env() so COPILOT_HOME / COPILOT_CLI_PATH
@@ -295,11 +295,13 @@ async def sdk_client(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[
         )
 
     client = copilot.CopilotClient(
-        base_directory=str(tmp_path_factory.mktemp("copilot-home")),
-        github_token=token,
-        log_level="info",
-        env=scrub_sdk_env(dict(os.environ)),
-        mode="copilot-cli",
+        mode="coding-agent",
+        runtime=copilot.RuntimeConnection.for_spawned_stdio(
+            env=scrub_sdk_env(dict(os.environ)),
+            base_directory=str(tmp_path_factory.mktemp("copilot-home")),
+        ),
+        github={"token": token},
+        observability={"log_level": "info"},
     )
     await client.start()
     yield client

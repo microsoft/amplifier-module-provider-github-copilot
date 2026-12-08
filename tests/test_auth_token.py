@@ -7,6 +7,7 @@ Contract: contracts/sdk-boundary.md
 from __future__ import annotations
 
 import os
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -260,71 +261,127 @@ class TestLogAuthSource:
         assert "GITHUB_TOKEN (env var)" not in msg  # lower-priority must not appear as active
 
     @pytest.mark.asyncio
-    async def test_mount_promotes_config_github_token_to_env(
+    async def test_mount_binds_config_token_without_touching_environ(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A hand-written config github_token must reach _resolve_token().
+        """Contract: sdk-boundary:Auth:MUST:4
 
-        Regression test for the config-key hygiene audit (work item b2a):
-        the github_token ConfigField (provider.py) was never read from
-        `config` by any code path -- only a wizard-collected answer worked,
-        because the wizard's generic secret-field handling separately
-        writes the value into os.environ[env_var]. A hand-written
-        settings.yaml config value for github_token was silently ignored.
-        Fails before the fix (GITHUB_TOKEN never gets set from config) and
-        passes after (mount() promotes it via _apply_config_github_token).
+        A config github_token binds to this instance's client and never
+        mutates os.environ (a second instance must not inherit it).
         """
         for var in self._AUTH_VARS:
             monkeypatch.delenv(var, raising=False)
 
         import amplifier_module_provider_github_copilot as _pkg
-        from amplifier_module_provider_github_copilot.sdk_adapter import client
 
         dummy_client = object()
+        acquire = AsyncMock(return_value=dummy_client)
         with (
-            patch.object(_pkg, "_acquire_shared_client", new=AsyncMock(return_value=dummy_client)),
+            patch.object(_pkg, "_acquire_shared_client", new=acquire),
             patch.object(_pkg, "_release_shared_client", new=AsyncMock()),
         ):
             cleanup = await _pkg.mount(
                 self._coordinator(), config={"github_token": "cfg-token-value"}
             )
-        assert callable(cleanup)
+        assert cleanup is not None
         await cleanup()
 
-        assert os.environ.get("GITHUB_TOKEN") == "cfg-token-value"
-        assert client._resolve_token() == "cfg-token-value"  # pyright: ignore[reportPrivateUsage]
+        acquire.assert_awaited_once_with("cfg-token-value")
+        assert os.environ.get("GITHUB_TOKEN") is None
 
     @pytest.mark.asyncio
-    async def test_mount_config_github_token_never_overrides_higher_priority_env(
+    async def test_wrapper_config_token_wins_over_env(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
     ) -> None:
-        """An ambient higher-priority auth env var must win over config.
+        """Contract: sdk-boundary:Auth:MUST:4
 
-        A stale/unrelated config value must never silently override an
-        already-active credential (e.g. agent-mode COPILOT_AGENT_TOKEN).
+        The token bound at construction beats any ambient env var, and an
+        unbound wrapper still falls back to the env resolver.
         """
-        for var in self._AUTH_VARS:
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("COPILOT_AGENT_TOKEN", "agent-token")
+        monkeypatch.setenv("GITHUB_TOKEN", "env-token")
 
+        from amplifier_module_provider_github_copilot.config._paths import ProviderPaths
+        from amplifier_module_provider_github_copilot.sdk_adapter import client as client_mod
+
+        paths = ProviderPaths(provider_home=tmp_path / "home", cache_home=tmp_path / "cache")
+        seen: list[Any] = []
+
+        class _FakeSdkClient:
+            def __init__(self, **kwargs: Any) -> None:
+                seen.append(kwargs.get("github"))
+
+            async def start(self) -> None:
+                return None
+
+        monkeypatch.setattr(client_mod, "CopilotClient", _FakeSdkClient)
+
+        for token, expected in (("cfg-token", "cfg-token"), (None, "env-token")):
+            seen.clear()
+            wrapper = client_mod.CopilotClientWrapper(token=token, provider_paths=paths)
+            await wrapper._ensure_client_initialized()  # pyright: ignore[reportPrivateUsage]
+            assert seen == [{"token": expected}]
+
+    @pytest.mark.asyncio
+    async def test_distinct_tokens_get_distinct_shared_clients(self) -> None:
+        """Contract: provider-protocol:mount:MUST:7
+
+        Two bindings with different tokens never share a client; the same
+        token shares one; the registry key never holds the raw token.
+        """
         import amplifier_module_provider_github_copilot as _pkg
-        from amplifier_module_provider_github_copilot.sdk_adapter import client
 
-        dummy_client = object()
-        with (
-            patch.object(_pkg, "_acquire_shared_client", new=AsyncMock(return_value=dummy_client)),
-            patch.object(_pkg, "_release_shared_client", new=AsyncMock()),
-        ):
-            cleanup = await _pkg.mount(
-                self._coordinator(), config={"github_token": "cfg-token-value"}
-            )
-        assert callable(cleanup)
-        await cleanup()
+        _pkg._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
+        made: dict[str | None, Any] = {}
 
-        assert os.environ.get("GITHUB_TOKEN") is None
-        assert client._resolve_token() == "agent-token"  # pyright: ignore[reportPrivateUsage]
+        def _make(token: str | None = None) -> Any:
+            c = MagicMock()
+            c.is_healthy.return_value = True
+            c.close = AsyncMock()
+            made[token] = c
+            return c
+
+        try:
+            with patch.object(_pkg, "CopilotClientWrapper", side_effect=_make):
+                a1 = await _pkg._acquire_shared_client("token-A")  # pyright: ignore[reportPrivateUsage]
+                a2 = await _pkg._acquire_shared_client("token-A")  # pyright: ignore[reportPrivateUsage]
+                b = await _pkg._acquire_shared_client("token-B")  # pyright: ignore[reportPrivateUsage]
+                ambient = await _pkg._acquire_shared_client()  # pyright: ignore[reportPrivateUsage]
+
+            assert a1 is a2
+            assert len({id(a1), id(b), id(ambient)}) == 3
+            assert set(made) == {"token-A", "token-B", None}
+            assert not any("token-" in str(k) for k in _pkg._shared_clients)  # pyright: ignore[reportPrivateUsage]
+
+            # Releasing one binding must not close another's client.
+            await _pkg._release_shared_client(b)  # pyright: ignore[reportPrivateUsage]
+            made["token-B"].close.assert_awaited_once()
+            made["token-A"].close.assert_not_called()
+            made[None].close.assert_not_called()
+        finally:
+            _pkg._shared_clients.clear()  # pyright: ignore[reportPrivateUsage]
+
+    def test_disposable_client_honors_config_token(self) -> None:
+        """Contract: sdk-boundary:Auth:MUST:4
+
+        The no-injected-client path builds its wrapper with the config token;
+        disabled values (YAML false/0) mean ambient auth, not a token "False".
+        """
+        from amplifier_module_provider_github_copilot import provider as provider_mod
+
+        def bound_token(config: dict[str, Any]) -> str | None:
+            wrapper = provider_mod.GitHubCopilotProvider(config=config)._client  # pyright: ignore[reportPrivateUsage]
+            return wrapper._token  # pyright: ignore[reportPrivateUsage]
+
+        assert bound_token({"github_token": " cfg "}) == "cfg"
+        assert bound_token({"github_token": False}) is None
+        assert bound_token({"github_token": "  "}) is None
+
+        assert provider_mod.config_github_token({"github_token": False}) is None
+        assert provider_mod.config_github_token({"github_token": 0}) is None
+        assert provider_mod.config_github_token({"github_token": "  "}) is None
 
     @pytest.mark.asyncio
     async def test_mount_succeeds_if_log_auth_source_raises(self) -> None:

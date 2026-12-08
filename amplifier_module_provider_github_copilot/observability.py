@@ -21,9 +21,10 @@ import dataclasses
 import functools
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 # Use kernel constant for PROVIDER_RETRY to ensure protocol compliance
@@ -149,6 +150,8 @@ class LlmLifecycleContext:
     # P2 Fix #8: Track emission state for auto-cleanup on exception
     request_emitted: bool = field(default=False)
     response_emitted: bool = field(default=False)
+    # Reads the call's metered total for the automatic error response.
+    cost_total: Callable[[], Decimal | None] | None = None
 
     async def emit_request(
         self,
@@ -157,16 +160,19 @@ class LlmLifecycleContext:
         tool_count: int,
         streaming: bool,
         timeout: float | None,
+        request_id: str,
         raw_request: dict[str, Any] | None = None,
     ) -> None:
         """Emit llm:request event.
 
         Contract: observability:Events:MUST:2
+        Contract: observability:Events:MUST:7 — request_id joins the call's events
         Contract: observability:Verbosity:MUST:1 — raw flag controls inclusion
         """
         payload: dict[str, Any] = {
             "provider": self.provider_name,
             "model": self.model,
+            "request_id": request_id,
             "message_count": message_count,
             "tool_count": tool_count,
             "streaming": streaming,
@@ -195,17 +201,22 @@ class LlmLifecycleContext:
         usage_output: int,
         usage_cache_read: int | None = None,
         usage_cache_write: int | None = None,
+        usage_reasoning: int | None = None,
+        usage_cost_usd: Decimal | None = None,
         finish_reason: str | None,
         content_blocks: int,
         tool_calls: int,
         sdk_session_id: str | None = None,
         sdk_pid: str | None = None,
+        resolved_model: str | None = None,
         raw_response: dict[str, Any] | None = None,
     ) -> None:
         """Emit llm:response event for successful completion.
 
         Contract: observability:Events:MUST:3
         Contract: observability:Events:SHOULD:3 — sdk_pid for log correlation
+        Contract: observability:Events:SHOULD:4 — ``model`` is the model actually used
+        Contract: observability:Cost:MUST:1 — usage.cost_usd as exact string or None
         Contract: observability:Verbosity:MUST:1 — raw flag controls inclusion
         """
         elapsed_ms = int((time.time() - self.start_time) * 1000)
@@ -226,10 +237,14 @@ class LlmLifecycleContext:
             usage_payload["cache_read_tokens"] = usage_cache_read
         if usage_cache_write is not None:
             usage_payload["cache_write_tokens"] = usage_cache_write
-
+        if usage_reasoning is not None:
+            usage_payload["reasoning_tokens"] = usage_reasoning
+        # Decimal is not JSON-safe; the string form is exact. None means unknown.
+        # Contract: observability:Cost:MUST:1
+        usage_payload["cost_usd"] = str(usage_cost_usd) if usage_cost_usd is not None else None
         payload: dict[str, Any] = {
             "provider": self.provider_name,
-            "model": self.model,
+            "model": resolved_model or self.model,
             "status": self.config.status.ok,
             "duration_ms": elapsed_ms,
             "usage": usage_payload,
@@ -246,6 +261,13 @@ class LlmLifecycleContext:
         # Contract: observability:Events:SHOULD:3
         if sdk_pid:
             payload["sdk_pid"] = sdk_pid
+
+        # Concrete model chosen by the runtime for an ``auto`` request.
+        # Contract: observability:Events:SHOULD:4
+        # ``model`` carries the model actually used; the requested id is kept apart.
+        if resolved_model:
+            payload["resolved_model"] = resolved_model
+            payload["requested_model"] = self.model
 
         # Enforce raw payload policy (contract: observability:Verbosity:MUST:1)
         if self.config.raw and raw_response:
@@ -267,10 +289,12 @@ class LlmLifecycleContext:
         *,
         error_type: str,
         error_message: str,
+        usage_cost_usd: Decimal | None = None,
     ) -> None:
         """Emit llm:response event for error.
 
         Contract: observability:Events:MUST:3
+        Contract: observability:Cost:MUST:6 — usage.cost_usd is the metered call total or None
         Contract: behaviors:Logging:MUST:4 - Sanitize error messages
         """
         from .security_redaction import diagnostic_error_message
@@ -288,6 +312,7 @@ class LlmLifecycleContext:
                 "duration_ms": elapsed_ms,
                 "error_type": error_type,
                 "error_message": sanitized_message,
+                "usage": {"cost_usd": str(usage_cost_usd) if usage_cost_usd is not None else None},
             },
         )
         self.response_emitted = True  # P2 Fix #8: Track emission for orphan prevention
@@ -385,5 +410,6 @@ async def llm_lifecycle(
             await ctx.emit_response_error(
                 error_type=type(exc).__name__,
                 error_message=str(exc),
+                usage_cost_usd=ctx.cost_total() if ctx.cost_total else None,
             )
         raise

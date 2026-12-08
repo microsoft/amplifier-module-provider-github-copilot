@@ -13,11 +13,69 @@ Three-Medium Architecture:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from decimal import Decimal
 from typing import Any
 
 # Import from config_loader to avoid circular import with models.py (A-03 fix)
+from ..config._policy import load_billing_config
 from ..config_loader import get_default_context_window, get_default_max_output_tokens
+
+# =============================================================================
+# Domain Types: catalog prices
+# Contract: sdk-boundary:ModelDiscovery:MUST:7
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class TokenRates:
+    """List-price USD per million tokens for one pricing tier."""
+
+    input: Decimal
+    output: Decimal
+    cache_read: Decimal
+    cache_write_5m: Decimal
+    cache_write_1h: Decimal
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    """Catalog list prices; ``long_context`` applies above ``threshold_tokens``.
+
+    The threshold counts the whole prompt: fresh input, cache reads and cache
+    writes. ``long_context`` is None (and the threshold 0) for a single-rate model.
+    """
+
+    standard: TokenRates
+    long_context: TokenRates | None = None
+    threshold_tokens: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe form with exact Decimal strings (model cache)."""
+        return {
+            "standard": {k: str(v) for k, v in asdict(self.standard).items()},
+            "long_context": (
+                None
+                if self.long_context is None
+                else {k: str(v) for k, v in asdict(self.long_context).items()}
+            ),
+            "threshold_tokens": self.threshold_tokens,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ModelPricing:
+        """Rebuild from ``to_dict`` output; raises on a malformed entry."""
+        long_rates = data["long_context"]
+        return cls(
+            standard=TokenRates(**{k: Decimal(v) for k, v in data["standard"].items()}),
+            long_context=(
+                None
+                if long_rates is None
+                else TokenRates(**{k: Decimal(v) for k, v in long_rates.items()})
+            ),
+            threshold_tokens=int(data["threshold_tokens"]),
+        )
+
 
 # =============================================================================
 # Domain Type: CopilotModelInfo (Isolation Layer)
@@ -46,11 +104,13 @@ class CopilotModelInfo:
         supported_reasoning_efforts: Tuple of supported reasoning effort levels
         default_reasoning_effort: Default reasoning effort level
         context_window_default: Default-tier prompt budget (max_prompt_tokens),
-            from billing.token_prices.context_max ELSE limits.max_prompt_tokens.
+            from billing.token_prices.max_prompt_tokens ELSE limits.max_prompt_tokens.
             Feeds the compaction budget when the long tier is off. 0 => unknown.
         context_window_long: Long-tier prompt budget, from
-            billing.token_prices.long_context.context_max ELSE context_window_default.
+            billing.token_prices.long_context.max_prompt_tokens ELSE context_window_default.
             0 => no long tier (enable_long_context becomes a no-op for the model).
+        pricing: List prices from billing.token_prices (USD per million tokens),
+            or None when the catalog does not carry a complete price set.
     """
 
     id: str
@@ -64,6 +124,64 @@ class CopilotModelInfo:
     context_window_default: int = 0
     context_window_long: int = 0
     supports_tools: bool = False
+    pricing: ModelPricing | None = None
+
+
+def _token_rates(prices: Any, batch_size: int) -> TokenRates | None:
+    """Convert one SDK price block (credits per batch) to USD per million tokens.
+
+    Returns None when any price is missing. A model with a single cache-write
+    price (everything except the 1-hour Anthropic tier) reports it for both
+    cache-write columns rather than inventing a second figure.
+    """
+    cache_write = prices.cache_write_price
+    one_hour = prices.cache_write1_h_price
+    if one_hour is None:
+        one_hour = cache_write
+    fields = (prices.input_price, prices.output_price, prices.cache_read_price, cache_write)
+    if any(value is None for value in fields):
+        return None
+    policy = load_billing_config()
+
+    def usd(value: float) -> Decimal:
+        return policy.usd_per_million_tokens(Decimal(str(value)), batch_size).normalize()
+
+    return TokenRates(
+        input=usd(prices.input_price),
+        output=usd(prices.output_price),
+        cache_read=usd(prices.cache_read_price),
+        cache_write_5m=usd(cache_write),
+        cache_write_1h=usd(one_hour),
+    )
+
+
+def _extract_pricing(token_prices: Any) -> ModelPricing | None:
+    """Translate SDK ``billing.token_prices`` to domain ModelPricing.
+
+    A long-context block with the same rates is no tier at all, so the model is
+    reported as single-rate. A tier whose rates differ needs the default
+    ``max_prompt_tokens`` as its threshold; without one the price is unknown.
+
+    Contract: sdk-boundary:ModelDiscovery:MUST:7
+    """
+    batch_size = token_prices.batch_size
+    if not batch_size or batch_size <= 0:
+        return None
+    standard = _token_rates(token_prices, batch_size)
+    if standard is None:
+        return None
+    long_prices = token_prices.long_context
+    if long_prices is None:
+        return ModelPricing(standard)
+    long_rates = _token_rates(long_prices, batch_size)
+    if long_rates is None:
+        return None
+    if long_rates == standard:
+        return ModelPricing(standard)
+    threshold = token_prices.max_prompt_tokens
+    if not threshold or threshold <= 0:
+        return None
+    return ModelPricing(standard, long_rates, threshold)
 
 
 def resolve_effective_window(info: CopilotModelInfo, enable_long_context: bool) -> int:
@@ -140,9 +258,8 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
             if context_window is None or context_window <= 0:
                 context_window = default_context
 
-        # The SDK's convenience list_models() discards max_output_tokens.
-        # The public typed RPC retains it, even for models whose prompt budget
-        # equals the context ceiling (where subtraction incorrectly yields 0).
+        # Prefer the advertised output limit: it stays correct for models whose
+        # prompt budget equals the context ceiling, where subtraction yields 0.
         advertised_output = getattr(limits, "max_output_tokens", None)
         if isinstance(advertised_output, int) and advertised_output > 0:
             max_output_tokens = advertised_output
@@ -165,6 +282,9 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
             supports_vision = False
             supports_reasoning_effort = False
         else:
+            # Never populated today: the SDK parsers read "toolCalls" but the
+            # runtime sends "tool_calls", so this stays None for every model.
+            # Fixed upstream, this lights up with no change here (issue pending).
             supports_tools = getattr(supports, "tool_calls", None) is True
             supports_vision = supports.vision if supports.vision is not None else False
             supports_reasoning_effort = (
@@ -189,13 +309,15 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
     billing = getattr(sdk_model, "billing", None)
     billing_default: int | None = None
     billing_long: int | None = None
+    pricing: ModelPricing | None = None
     if billing is not None:
         token_prices = billing.token_prices
         if token_prices is not None:
-            billing_default = token_prices.context_max
+            billing_default = token_prices.max_prompt_tokens
             long_prices = token_prices.long_context
             if long_prices is not None:
-                billing_long = long_prices.context_max
+                billing_long = long_prices.max_prompt_tokens
+            pricing = _extract_pricing(token_prices)
 
     # Default-tier budget: billed prompt budget ELSE the limits' max_prompt_tokens
     # ELSE the static policy fallback. Long-tier budget collapses to default when
@@ -219,4 +341,5 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
         context_window_default=context_window_default,
         context_window_long=context_window_long,
         supports_tools=supports_tools,
+        pricing=pricing,
     )

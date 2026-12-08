@@ -158,7 +158,7 @@ class TestDisconnectFailureInit:
 class TestDisconnectTimeout:
     """Tests that session disconnect has a timeout to prevent indefinite hangs.
 
-    Contract: sdk-boundary:BinaryResolution (implies responsible resource cleanup)
+    Contract: sdk-boundary.md - session disconnect cleanup
     P2 performance fix: disconnect() without timeout can hang indefinitely.
     """
 

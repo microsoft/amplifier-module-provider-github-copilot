@@ -1,9 +1,15 @@
 # Contract: SDK Boundary (The Membrane)
 
 ## Version
-- **Current:** 1.15 (SDK v1.0.15 - ToolForwarding hardened: `SDKToolWrapper.is_terminal` added to mirror the SDK's new `copilot.tools.Tool.is_terminal` field; MinimalMode extended to MUST:1-18 for two new mode-gated `create_session` defaults)
+- **Current:** 1.21 (SDKSurface:MUST:6 wording; ModelDiscovery:MUST:5 listed in the clause tables; SDK `microsoft-copilot-sdk` 2.0.6 - distribution renamed; `CopilotClient` requires `mode` and takes a spawned-stdio `runtime=`; `create_session` options are grouped; `copilot.generated.*` is private)
 - **Module Reference:** amplifier_module_provider_github_copilot/sdk_adapter/
 - **Status:** Non-Negotiable Constraint
+- **Update (v1.21):** 2026-12-05 - SDKSurface:MUST:6 said the provider passes none of the optional send kwargs; it passes `response_schema` for JSON-schema requests; ModelDiscovery:MUST:5 was in the body but missing from the clause tables. Wording only.
+- **Update (v1.20):** 2026-12-03 - ModelDiscovery:MUST:7 added: the catalog's own list prices (`billing.token_prices`) are translated to `ModelPricing` and exposed as `pricing_details` (plus core `pricing` for single-rate models), so `amplifier provider models` shows a price. Models without a complete price set (for example `auto`, whose price depends on the model it resolves to) stay unpriced.
+- **Update (v1.19):** 2026-12-03 - Config:MUST:7 added: every option of the SDK's `create_session` is classified as set by the provider or waived with a named reason, and a test fails on any option that is not classified. Before this, MinimalMode pinned the options already known to be mode-gated, so a new SDK option with a permissive default could pass unnoticed. No behavior change.
+- **Update (v1.18):** 2026-12-03 - Models:MUST:1 wording corrected: `CopilotClient.list_models()` has returned `max_output_tokens` since SDK 1.0.29, so it no longer "loses" the limit. The provider keeps the typed `rpc.models.list()` call because `list_models()` memoizes and cannot serve the `force_refresh` probe. No behavior change.
+- **Update (v1.17):** 2026-12-02 - SDK moved from `github-copilot-sdk` 1.0.35 to `microsoft-copilot-sdk` 2.0.6 (same `copilot` import package; the two distributions collide on `site-packages/copilot`, so uninstall the old one first). (1) Import Quarantine: the `copilot.generated.*` package is now private (`copilot._generated`); the public `copilot.rpc` re-exports what the membrane needs (`PermissionDecisionReject`, `ModelCapabilitiesOverrideLimits`, `ModelsListRequest`), so the `copilot.generated` carve-out is gone and no generated import is permitted. `ModelLimitsOverride` is replaced by `ModelCapabilitiesOverrideLimits`. (2) `CopilotClient.__init__` is keyword-only and `mode` is required; the provider passes `mode="coding-agent"` (was `copilot-cli`) and a spawned-stdio `runtime=` built by the membrane helper `make_spawned_runtime()` (`RuntimeConnection.for_spawned_stdio(env=..., base_directory=...)`), `observability={"log_level": ...}`, and `github={"token": ...}` when a token resolves. The 2.0 default runtime is in-process, so the explicit spawned runtime is what keeps the scrubbed env, the process id, and the bounded stop. (3) `create_session` options are grouped; each flat kwarg named in this contract maps to its group as listed in the MinimalMode and ToolForwarding sections (for example `available_tools` -> `tools.available_tools`, `on_permission_request` -> `permissions.on_request`, `reasoning_effort` and `model_capabilities` -> `inference`). (4) ToolForwarding: `copilot.tools.Tool` gained `exposure` and `only_overrides_built_in_tool`, which the SDK reads when building the wire definition; `SDKToolWrapper` mirrors both with SDK defaults (`None` / `False`). (5) Model translation reads the prompt budget from `billing.token_prices.max_prompt_tokens` (was `context_max`). (6) `SessionEventType` gained three members, all DROP in `events.yaml`. (7) MinimalMode:MUST:19 added: a live canary proves the runtime loads no instruction or skill files from the working directory. (8) The hand-written `typings/copilot` stubs are removed: the SDK ships `py.typed`, the stubs had drifted from the real surface, and pyright results are identical without them. SDKSurface:MUST:2 (`ReasoningEffort` identity) and MUST:5 (`workspace_path` cached property) only kept those stubs honest, so both are retired. (9) MinimalMode:MUST:20 added: `instructions.skip_custom_instructions=True`. The SDK defaults it only in `mode="empty"`. Repro with the pin off, no system message, a working directory holding `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md` each with a distinct marker word, and the prompt "What is 2+2? Reply with just the number.": `claude-sonnet-5.5` echoed all three markers in 5 of 5 runs and `auto` in 4 of 5; with the pin on, every run answered "4". A request that carries a system message did not show the leak. (10) Binary Resolution retired: the 2.0 wheel is pure Python with no `copilot/bin`, and the SDK downloads, verifies and marks its own runtime executable on first client start (cached under `~/.cache/copilot-sdk`). Clauses MUST:1-9 describe a pre-start locate-and-chmod step that no longer has a binary to act on, so the step, its helpers (`_permissions.py`, `_spec_utils.py`, and all of `_platform.py` except `is_pytest_running`) and their tests are removed. MUST:10 (typed errors are not re-translated) is unchanged. Clause numbers are not reused.
+- **Update (v1.16):** 2026-12-02 - SDK bumped v1.0.15 -> v1.0.35. (1) ToolForwarding: the SDK's `copilot.tools.Tool` gained `namespace` (experimental tool-discovery grouping, default `None`) and `idempotent: bool = False` (retry-safety hint); the SDK reads both in `_tool_to_wire_definition` (`session.py`) for every tool definition. The duck-typed `SDKToolWrapper` lacked them, so every tool-forwarding turn raised `AttributeError` (the `defer` / `metadata` / `is_terminal` failure mode). Both were added with SDK-default values (`None` / `False` omit the `namespace` / `idempotent` wire keys); the provider sets neither because Amplifier pre-loads all tools and owns their execution. The v1.0.35 builder also always emits `hasHandler` (false for the wrapper, which carries no handler). (2) SDKSurface:MUST:6: `CopilotSession.send` gained keyword-only `client_turn_id`; the provider passes none (default `None`, omitted from the wire). (3) `copilot.session.ReasoningEffort` is now a plain `str` alias rather than a `Literal`; see provider-protocol:complete:MUST:11.
 - **Update (v1.15):** 2026-09-29 - SDK bumped v1.0.7 -> v1.0.15 (bundled CLI 1.0.89). (1) ToolForwarding: the SDK's `copilot.tools.Tool` gained `is_terminal: bool = False` (installed v1.0.15 `tools.py:93`: a successful call to a terminal tool ends the agent turn); the SDK reads it when building tool wire-definitions on BOTH paths, create (`client.py:2617-2618`) and resume (`client.py:3407-3408`): `if tool.is_terminal: definition["isTerminal"] = True`. The duck-typed `SDKToolWrapper` lacked it, so every tool-forwarding turn would raise `AttributeError` (the `defer` / `metadata` failure mode). `SDKToolWrapper.is_terminal` added, defaulting to `False` (omits the wire key = pre-v1.0.15 payload). The provider never marks a tool terminal: Amplifier's orchestrator owns tool execution and the SDK never executes a forwarded tool (deny-destroy:NoExecution:MUST:3). (2) MinimalMode: v1.0.15 adds mode-gated empty-mode default helpers `_custom_agents_local_only_default` (`_mode.py:254-259`, empty default `True`) and `_enable_experimental_mode_default` (`_mode.py:262-267`, empty default `False`). Under `mode="copilot-cli"` both return `None`, so they are pinned to the SDK empty-mode defaults (MUST:17-18). (3) SDKSurface:MUST:6: `CopilotSession.send` gained keyword-only `source` and `response_schema`; the provider passes neither. (4) New `CopilotClient.__init__` kwargs (`builtin_plugin_directories`, `extension_launch_provider`, `installation_confirmation_handler`, `client_info`) are left unset: with `None` nothing is registered at startup, and an unhandled `installations.confirm` request is answered with an error by the SDK (`installation_confirmation.py`), which fails closed. SDKSurface:MUST:8 is an "at least" set, so no clause change.
 - **Update (v1.14):** 2026-07-22 — ToolForwarding hardened for v1.0.7. The SDK's `copilot.tools.Tool` gained a `metadata: dict[str, Any] | None` field (installed v1.0.7 `tools.py:78`, docstring `tools.py:186`: "Opaque, host-defined metadata associated with the tool definition"); the SDK reads it when building tool wire-definitions on BOTH paths — create (`client.py:2182-2183`) and resume (`client.py:2858-2859`): `if tool.metadata is not None: definition["metadata"] = tool.metadata`. The provider's duck-typed `SDKToolWrapper` lacked it, so every tool-forwarding turn would raise `AttributeError: 'SDKToolWrapper' object has no attribute 'metadata'` — the exact `defer` failure mode from v1.12, reachable only by an E2E that exercises the real tool-definition builder (not the mocked unit suite or tool-less live smoke). `SDKToolWrapper.metadata` added, defaulting to `None` (omits the wire key = byte-identical pre-v1.0.7 payload); Amplifier attaches no host-defined tool metadata. The existing Tier-6 structural guard (`test_sdk_assumptions.py`) already fails RED on any unmirrored SDK `Tool` field; a v1.0.7 wire-omission regression test (`tests/test_sdk_boundary_contract.py::test_wrapper_survives_sdk_v107_tool_definition_build`) additionally pins that `metadata is None` omits the key. Also: 6 new v1.0.7 SDK session-event types classified as DROP (config-driven), pinned to exact DROP in `tests/test_event_classifications.py`.
 - **Update:** 2026-06-21 — Client Lifecycle annotated with the v1.0.2 graceful-shutdown teardown-latency observation. A real-world WSL E2E probe of the provider's `close()`→SDK `stop()` path shows a clean teardown takes ~12s ONCE PER LIFECYCLE: the graceful runtime-shutdown RPC acks in <1s (`client.py:1455` success branch, not `:1462` fail), then the drained CLI process does not self-exit so the bounded `wait(timeout=10)` (`client.py:1491-1496`) elapses and `terminate()` (`:1498`) reaps it — bounded, deterministic, zero orphans, no SIGKILL, NOT per-turn (runtime reused across turns). SDK-owned behavior; provider only calls `stop()`. No source change.
@@ -11,6 +17,8 @@
 - **Update (v1.11):** 2026-06-21 — SDK bumped b10 → v1.0.2 (GA, 1.0.1, 1.0.2). MinimalMode extended from MUST:1-15 to MUST:1-16: v1.0.2 adds a mode-gated `memory` session capability whose empty-mode default helper `_memory_default` (installed v1.0.2 `_mode.py:264-276`) returns `{"enabled": False}` only when `mode == "empty"`; our adapter ships `mode="copilot-cli"`, so leaving `memory` unset hands session-memory control to the bundled CLI. Pinned to `{"enabled": False}` (MUST:16). The b10→v1.0.2 span is non-breaking per the SDK diff analysis + freeze-diff battery: the only production wire-shape change is the `memory` emit plus three config-driven event drops (see event-vocabulary 1.4). v1.0.2 also lands a graceful runtime shutdown on the once-per-lifecycle `stop()` path, bounded by `_RUNTIME_SHUTDOWN_TIMEOUT_SECONDS=10` (NOT per-turn).
 - **Update (v1.10):** 2026-06-01 — MinimalMode extended from MUST:1-6 to MUST:1-15. b10 added 8 new `create_session` kwargs gating SDK-internal capabilities (session store, skills loader, file hooks, host git, on-demand instruction discovery, embedding retrieval, embedding cache storage, MCP OAuth token storage), plus the pre-existing b9 `enable_session_telemetry` consolidated here. Helpers at b10 `_mode.py:185-258` only collapse `None` to defaults when `mode == "empty"`; our adapter ships `mode="copilot-cli"` (`sdk_adapter/client.py:419-424`), so leaving any kwarg unset hands control to the bundled CLI. Explicit pin is a real wire-shape change, not intent-pinning. v1.10 pins the 9th mode-gated default (`mcp_oauth_token_storage`) and corrects the v1.9 claim that `mcp_servers={}` foreclosed its wire-emit — it does not; the emit is independent at b10 `client.py:1863-1865`. v1.8 SDKSurface clauses verified byte-compatible against b10 — no production source change beyond the 9 MinimalMode emits.
 - **History:**
+  - **1.17** - SDK `microsoft-copilot-sdk` 2.0.6: Import Quarantine MUST:5-7 updated (distribution name; `ModelCapabilitiesOverrideLimits` replaces `ModelLimitsOverride`; `copilot.generated.*` carve-out removed, public `copilot.rpc` imports used). Auth/MinimalMode/Session/ToolForwarding clauses re-expressed against the grouped `create_session` options and the `mode="coding-agent"` / spawned `runtime=` constructor; `SDKToolWrapper` gained `exposure` and `only_overrides_built_in_tool`. Guards: `tests/test_sdk_boundary_quarantine.py::test_private_generated_package_is_never_imported`; `tests/test_sdk_assumptions.py::TestSDKToolWrapperCoversSDKToolSurface`; `tests/test_sdk_boundary_contract.py`. Companion event change: 3 new explicit DROP entries in `events.yaml`. BinaryResolution:MUST:1-9 retired (pure-Python wheel; the SDK downloads and prepares its own runtime); MUST:10 kept. MinimalMode:MUST:19-20 added.
+  - **1.16** - SDK v1.0.35: ToolForwarding:MUST:2 extended (`SDKToolWrapper.namespace: Any = None` and `SDKToolWrapper.idempotent: bool = False`, mirroring `copilot.tools.Tool`; `None` / `False` omit the wire keys). SDKSurface:MUST:6 extended with `client_turn_id`. Guards: `tests/test_sdk_assumptions.py::TestSDKToolWrapperCoversSDKToolSurface` fails RED without the new fields; `TestCopilotSessionSendSignaturePin` pins the `send` kwargs. Companion event change: 17 new explicit DROP entries in `events.yaml`.
   - **1.15** - SDK v1.0.15: ToolForwarding:MUST:2 extended (`SDKToolWrapper.is_terminal: bool = False`, mirroring `copilot.tools.Tool.is_terminal`, read at `client.py:2617-2618` create and `:3407-3408` resume; `False` omits the `"isTerminal"` wire key). MinimalMode:MUST:17 (`custom_agents_local_only=True`) and MUST:18 (`enable_experimental_mode=False`) added for the two new v1.0.15 mode-gated helpers. Pinning `custom_agents_local_only` makes the SDK send one post-create `session.options.update` RPC per session (`_post_create_options_patch` returns a non-empty patch in copilot-cli mode when any option is non-None). SDKSurface:MUST:6 extended with `source` / `response_schema`. Guards: the Tier-6 field-set introspection (`tests/test_sdk_assumptions.py::TestSDKToolWrapperCoversSDKToolSurface`) fails RED without `is_terminal`; `tests/test_sdk_boundary_contract.py::test_wrapper_survives_sdk_v1015_tool_definition_build` replays the v1.0.15 definition loop and pins `is_terminal is False => key omitted`; `test_no_unpinned_sdk_mode_gated_capability` enforces MUST:17-18. Companion event change: 30 new explicit DROP entries in `events.yaml` (10 more covered by the existing `permission.*` / `skill.*` / `subagent.*` wildcards).
   - **1.14** — SDK v1.0.7: ToolForwarding:MUST:2 extended — `SDKToolWrapper` gains `metadata: dict[str, Any] | None = None`, mirroring the SDK's own `copilot.tools.Tool.metadata` (installed v1.0.7 `tools.py:78`). The SDK reads `tool.metadata` building tool wire-definitions on BOTH the create (`client.py:2182-2183`) and resume (`client.py:2858-2859`) paths; the duck-typed wrapper lacking it would raise `AttributeError` on every tool-forwarding turn — the identical failure mode to `defer` (v1.12), unreachable by the mocked unit suite or tool-less live smoke, only by an E2E exercising the real tool-definition builder. `None` default omits the `"metadata"` wire key (byte-identical pre-v1.0.7 payload); Amplifier attaches no opaque host-defined tool metadata. Guards: the durable Tier-6 field-set introspection (`tests/test_sdk_assumptions.py`) fails RED on any future unmirrored SDK `Tool` field; `tests/test_sdk_boundary_contract.py::test_wrapper_survives_sdk_v107_tool_definition_build` replays the v1.0.7 definition loop and pins `metadata is None ⇒ key omitted`. Companion event change: 6 new v1.0.7 session-event types classified DROP (config-driven, event-vocabulary), pinned to exact DROP in `tests/test_event_classifications.py`.
   - **1.13** — SDK v1.0.2: Client Lifecycle annotated (no source change) with the observed graceful-shutdown teardown cost from the real-world WSL E2E. Provider `close()`→SDK `stop()` takes ~12s ONCE PER LIFECYCLE: graceful runtime-shutdown RPC acked <1s (`client.py:1455` success branch, `runtime shutdown complete`; the `:1462` fail branch never fires), then the drained CLI process does not self-exit so the bounded `wait(timeout=_RUNTIME_SHUTDOWN_TIMEOUT_SECONDS=10)` (`client.py:1491-1496`) elapses and `terminate()` (`:1498`) reaps it. Bounded, deterministic, zero orphans, no SIGKILL. Runtime reused across turns so the cost is lifecycle-end only, never per-turn. SDK-owned; the provider only invokes `stop()`.
@@ -45,9 +53,9 @@ This contract ensures the provider remains testable, maintainable, and isolated 
    > **Note:** Currently SDK imports are spread across multiple files in sdk_adapter/. Target: create _imports.py to quarantine all SDK imports.
 3. **MUST NOT** allow SDK imports in ANY module outside `sdk_adapter/`
 4. **MUST NOT** export SDK types from `sdk_adapter/__init__.py`
-5. **MUST** fail at import time with a clear error if `github-copilot-sdk` is not installed (eager dependency check)
-6. **MUST** use direct imports for the currently pinned SDK version. Multi-level fallback chains are only needed when supporting a version range that spans a breaking import reorganisation. With `==1.0.0b10`, the canonical locations are: `CopilotClient` from `copilot` root (defined in `copilot.client`, re-exported at root, keyword-only `__init__` per `SDKSurface:MUST:8`); `ModelLimitsOverride` and `ModelCapabilitiesOverride` from `copilot` root; `PermissionRequestResult` from `copilot.session` (type alias `PermissionDecision | PermissionNoResult` — NOT a constructor); `PermissionDecisionReject` from `copilot.generated.rpc` (carve-out: variants of `PermissionDecision` are not re-exported at `copilot` root, so the membrane imports the variant directly from its canonical generated location per `copilot/generated/rpc.py:10054-10060`). If an import moves in a future version, update the pin AND the import together.
-7. **MUST** permit imports from `copilot.generated.*` ONLY inside `sdk_adapter/_imports.py` AND ONLY for variant classes that the SDK does not re-export at the `copilot` package root (currently: `PermissionDecisionReject`). Each such import MUST be tagged with a `# TODO(owner YYYY):` or `# HACK(<url>):` marker citing the upstream re-export gap so the membrane debt is visible.
+5. **MUST** fail at import time with a clear error if `microsoft-copilot-sdk` is not installed (eager dependency check)
+6. **MUST** use direct imports for the currently pinned SDK version. Multi-level fallback chains are only needed when supporting a version range that spans a breaking import reorganisation. With `==2.0.6`, the canonical locations are: `CopilotClient`, `RuntimeConnection` and `ModelCapabilitiesOverride` from the `copilot` root (`CopilotClient.__init__` is keyword-only per `SDKSurface:MUST:8`); `PermissionRequestResult` from `copilot.session` (type alias `PermissionDecision | PermissionNoResult` — NOT a constructor); `PermissionDecisionReject`, `ModelCapabilitiesOverrideLimits` and `ModelsListRequest` from `copilot.rpc`. If an import moves in a future version, update the pin AND the import together.
+7. **MUST NOT** import from `copilot.generated.*` or `copilot._generated` anywhere. The SDK treats the generated package as private; every symbol the membrane needs is re-exported from a public module (see MUST:6).
 8. **MUST** encapsulate SDK constructor calls — including field names and Literal values — inside `_imports.py`. Other modules call factories (e.g., `make_permission_denied()`), not SDK constructors directly.
 
 ### SDK Version History (Import Changes)
@@ -79,9 +87,8 @@ This contract ensures the provider remains testable, maintainable, and isolated 
 
 ```
 sdk_adapter/
-├── __init__.py          # Exports ONLY domain types and SDK-independent utilities
+├── __init__.py          # Exports ONLY domain types and the client wrapper
 ├── _imports.py          # THE ONLY FILE with SDK imports (quarantined)
-├── _spec_utils.py       # SDK-independent utilities (find_spec, no imports)
 ├── types.py             # Domain type definitions (SessionHandle, DomainEvent, SessionConfig)
 ├── client.py            # SDK session lifecycle (create, send, close)
 ├── extract.py           # SDK event → domain type extraction
@@ -107,13 +114,13 @@ The `sdk_adapter/` package exposes a **public API** via `__init__.py`. All other
 **WRONG — Bypasses membrane:**
 ```python
 # ❌ Domain code reaching into private module
-from amplifier_module_provider_github_copilot.sdk_adapter._imports import get_copilot_spec_origin
+from amplifier_module_provider_github_copilot.sdk_adapter._imports import CopilotClientWrapper
 ```
 
 **RIGHT — Uses membrane API:**
 ```python
 # ✓ Domain code uses public API
-from amplifier_module_provider_github_copilot.sdk_adapter import get_copilot_spec_origin
+from amplifier_module_provider_github_copilot.sdk_adapter import CopilotClientWrapper
 ```
 
 ### Rationale
@@ -212,7 +219,7 @@ class DomainEvent:
 
 ## SDK Event Structure (v0.1.33+)
 
-**Reference:** SDK SessionEvent structure from github-copilot-sdk
+**Reference:** SDK SessionEvent structure from microsoft-copilot-sdk
 
 This section documents the **actual** SDK event structure for use in mocks and tests.
 Provider code MUST extract content from these locations:
@@ -308,17 +315,17 @@ The SDK has **three separate parameters** for tool configuration:
 
 | Parameter | Type | Purpose |
 |-----------|------|---------|
-| `tools` | `list[Tool]` | **Custom tool definitions** — Amplifier's tools for the LLM |
-| `available_tools` | `list[str]` | Built-in tool **name allowlist** — empty list disables all SDK built-ins |
-| `excluded_tools` | `list[str]` | Built-in tool **name denylist** — ignored if `available_tools` is set |
+| `tools.definitions` | `list[Tool]` | **Custom tool definitions** — Amplifier's tools for the LLM |
+| `tools.available_tools` | `list[str]` | Built-in tool **name allowlist** — empty list disables all SDK built-ins |
+| `tools.excluded_tools` | `list[str]` | Built-in tool **name denylist** — ignored if `available_tools` is set |
 
 ### MUST Constraints
 
-1. **MUST** forward `ChatRequest.tools` to SDK session via `session_config["tools"]`
+1. **MUST** forward `ChatRequest.tools` to the SDK session as `tools.definitions` (omitted when no tools are provided)
 2. **MUST** convert Amplifier `ToolSpec` objects to SDK-compatible objects with required attributes
-3. **MUST** set `available_tools` to the list of Amplifier tool names (allowlist strategy per deny-destroy:Allowlist:MUST:1)
+3. **MUST** set `tools.available_tools` to the list of Amplifier tool names (allowlist strategy per deny-destroy:Allowlist:MUST:1)
 4. **MUST** set `overrides_built_in_tool=True` on all user tools (per deny-destroy:ToolSuppression:MUST:2)
-5. **MUST NOT** confuse `tools` (custom definitions) with `available_tools` (built-in allowlist)
+5. **MUST NOT** confuse `tools.definitions` (custom definitions) with `tools.available_tools` (built-in allowlist)
 
 ### SDK Tool Format
 
@@ -339,6 +346,9 @@ for tool in tools:
         definition["metadata"] = tool.metadata
     if tool.is_terminal:              # ← SDK v1.0.15 reads tool.is_terminal (client.py:2617-2618, :3407-3408)
         definition["isTerminal"] = True
+    # SDK v1.0.35+ builds the definition in session.py `_tool_to_wire_definition`
+    # and also reads tool.namespace, tool.idempotent, tool.exposure and
+    # tool.only_overrides_built_in_tool (None / False => key omitted)
 ```
 
 **Required attributes on each tool object:**
@@ -351,6 +361,10 @@ for tool in tools:
 - `defer: Literal["auto", "never"] | None` — **MUST exist** (SDK v1.0.2 reads `tool.defer` when building tool definitions); set to `None` so the `defer` key is omitted from the wire payload (exact pre-v1.0.2 behavior). Amplifier pre-loads all tools at the kernel layer, so the SDK's lazy tool-search deferral stays off. Mirrors the SDK's own `copilot.tools.Tool.defer` field.
 - `metadata: dict[str, Any] | None` — **MUST exist** (SDK v1.0.7 reads `tool.metadata` when building tool definitions — `client.py:2182-2183` create, `:2858-2859` resume); set to `None` so the `metadata` key is omitted from the wire payload (exact pre-v1.0.7 behavior). Opaque host-defined tool metadata; Amplifier attaches none. Mirrors the SDK's own `copilot.tools.Tool.metadata` field (installed v1.0.7 `tools.py:78`).
 - `is_terminal: bool` - **MUST exist** (SDK v1.0.15 reads `tool.is_terminal` when building tool definitions: `client.py:2617-2618` create, `:3407-3408` resume); set to `False` so the `isTerminal` key is omitted from the wire payload (exact pre-v1.0.15 behavior). A terminal tool ends the agent turn after a successful call; the provider never requests that, because Amplifier's orchestrator owns tool execution (deny-destroy:NoExecution:MUST:3). Mirrors the SDK's own `copilot.tools.Tool.is_terminal` field (installed v1.0.15 `tools.py:93`).
+- `namespace: Any` - **MUST exist** (SDK v1.0.35 reads `tool.namespace` when building tool definitions, `session.py` `_tool_to_wire_definition`); set to `None` so the key is omitted from the wire payload. Experimental tool-discovery grouping; Amplifier pre-loads all tools, so it is never set. Mirrors `copilot.tools.Tool.namespace`.
+- `idempotent: bool` - **MUST exist** (SDK v1.0.35 reads `tool.idempotent` in the same builder); set to `False` so the key is omitted from the wire payload. A retry-safety hint for the runtime; the SDK never executes a forwarded tool (deny-destroy:NoExecution:MUST:3), so it carries no meaning here. Mirrors `copilot.tools.Tool.idempotent`.
+- `exposure: Any` - **MUST exist** (SDK 2.0 reads `tool.exposure` in the same builder); set to `None` so the key is omitted from the wire payload. Mirrors `copilot.tools.Tool.exposure`; Amplifier pre-loads all tools, so it is never set.
+- `only_overrides_built_in_tool: bool` - **MUST exist** (SDK 2.0 reads it in the same builder); set to `False` so the key is omitted from the wire payload. The provider already marks its tools with `overrides_built_in_tool=True`; this narrower variant is never requested. Mirrors `copilot.tools.Tool.only_overrides_built_in_tool`.
 
 **Implementation:** Use `SDKToolWrapper` dataclass from `sdk_adapter/types.py`:
 ```python
@@ -366,6 +380,10 @@ class SDKToolWrapper:
     defer: Literal["auto", "never"] | None = None  # SDK v1.0.2 reads tool.defer; None = not deferred (omitted from wire)
     metadata: dict[str, Any] | None = None  # SDK v1.0.7 reads tool.metadata; None = omitted from wire (pre-v1.0.7 payload)
     is_terminal: bool = False  # SDK v1.0.15 reads tool.is_terminal; False = omitted from wire (pre-v1.0.15 payload)
+    namespace: Any = None  # SDK v1.0.35 reads tool.namespace; None = key omitted from wire
+    idempotent: bool = False  # SDK v1.0.35 reads tool.idempotent; False = key omitted from wire
+    exposure: Any = None  # SDK 2.0 reads tool.exposure; None = key omitted from wire
+    only_overrides_built_in_tool: bool = False  # SDK 2.0 reads it; False = key omitted from wire
 
 def convert_tools_for_sdk(tools: list[Any]) -> list[SDKToolWrapper]:
     # Handles both ToolSpec objects (attribute access) and dicts
@@ -379,7 +397,7 @@ without importing SDK types, and causes SDK to skip handler registration.
 
 ### Why This Matters
 
-Without tool definitions in `session_config["tools"]`:
+Without tool definitions in `tools.definitions`:
 - The LLM has no tool definitions to invoke
 - LLM writes fake tool patterns as text (`<function_calls>`, `[Tool Call:]`)
 - Provider returns raw text instead of structured `tool_calls`
@@ -401,7 +419,7 @@ Both formats are valid and the provider handles them transparently during conver
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:ToolForwarding:MUST:1` | tools from ChatRequest forwarded to session_config["tools"] |
+| `sdk-boundary:ToolForwarding:MUST:1` | tools from ChatRequest forwarded as tools.definitions |
 | `sdk-boundary:ToolForwarding:MUST:2` | Amplifier tools converted to SDK format |
 | `sdk-boundary:ToolForwarding:MUST:3` | available_tools set to tool names allowlist when tools provided; empty list when no tools |
 | `sdk-boundary:ToolForwarding:MUST:4` | tools and available_tools not conflated |
@@ -440,23 +458,23 @@ def translate_sdk_error(exc: Exception, config: ErrorConfig) -> LLMError:
 
 ## Session Configuration Contract
 
-The dict passed to `client.create_session()` MUST satisfy these constraints:
+The options passed to `client.create_session()` MUST satisfy these constraints. SDK 2.0 groups them; names below use `group.option` form.
 
 ### MUST Constraints
 
-1. **MUST** set `available_tools` to the list of Amplifier tool names (allowlist)
-2. **MUST** use `system_message.mode: "replace"` when system_message is provided
-3. **MUST** set `on_permission_request` handler on every session
-4. **MUST** set `streaming: true` for event-based tool capture
-5. **MUST** pass deny hook via `session_config["hooks"]` at creation time (NOT registered after)
-6. **MUST NOT** include keys that are not in SDK's SessionConfig TypedDict
-
+1. **MUST** set `tools.available_tools` to the list of Amplifier tool names (allowlist)
+2. **MUST** always send `system_message.mode: "replace"`, with empty content when the caller gave no system message. The provider is a dumb pipe: the SDK's default agent prompt (persona, tool list, host cwd) MUST never reach the model.
+3. **MUST** set `permissions.on_request` on every session. The SDK leaves requests pending when it is omitted, so the deny handler is always passed.
+4. **MUST** set `events.streaming: true` for event-based tool capture
+5. **MUST** pass the deny hook via `hooks.handlers.on_pre_tool_use` at creation time (NOT registered after)
+6. **MUST NOT** pass options that `create_session` does not accept
+7. **MUST** classify every option of the SDK's `create_session` as either set by the provider (pinned or per request) or waived with a named reason (a control that makes the runtime default safe, or an opt-in input the provider never supplies). An option the SDK adds later is unclassified and MUST fail the build until it is classified.
 ### Rationale
 
-- **available_tools=<tool_names>**: SDK exposes built-in tools (list_agents, bash, view, edit) by default. Setting `available_tools` to the list of Amplifier tool names creates an allowlist—only those tools are visible to the model. This prevents SDK built-ins from appearing in completions. Note: `available_tools=[]` would disable ALL tools including Amplifier's, so we use a non-empty allowlist.
+- **tools.available_tools=<tool_names>**: SDK exposes built-in tools (list_agents, bash, view, edit) by default. Setting `available_tools` to the list of Amplifier tool names creates an allowlist—only those tools are visible to the model. This prevents SDK built-ins from appearing in completions. Note: `available_tools=[]` would disable ALL tools including Amplifier's, so we use a non-empty allowlist.
 - **mode="replace"**: With "append", SDK injects "You are GitHub Copilot CLI..." before our system message. With "replace", our bundle persona takes precedence.
-- **on_permission_request**: SDK v0.1.33+ requires this handler. We deny all permission requests as the first line of defense.
-- **streaming=true**: Required for event-based tool capture. Non-streaming mode cannot capture tool calls.
+- **permissions.on_request**: We deny all permission requests as the first line of defense.
+- **events.streaming=true**: Required for event-based tool capture. Non-streaming mode cannot capture tool calls.
 
 ---
 
@@ -465,6 +483,25 @@ The dict passed to `client.create_session()` MUST satisfy these constraints:
 **Purpose:** Disable SDK features that Amplifier handles, reducing overhead and ensuring Amplifier is the true orchestrator.
 
 **Evidence:** Sessions `7db2b5f7-28e8-49ca-aa6c-562a65331ec4` (baseline) and `2fa58db6-7a30-4d78-8bf8-e9ad3f4c54bf` showed 57% wall-clock improvement (12.5s → 5.4s) and elimination of compaction processing.
+
+**Option names (SDK 2.0).** The constraint table keeps the original flat option names for traceability. `create_session` takes them grouped:
+
+| Flat name | Passed as |
+|-----------|-----------|
+| `infinite_sessions`, `enable_session_store`, `skip_embedding_retrieval`, `embedding_cache_storage`, `memory` | `state.infinite_sessions`, `state.enable_cross_session_store`, `state.skip_embedding_retrieval`, `state.embedding_cache_storage`, `state.memory` |
+| `enable_config_discovery` | `enable_config_discovery` (unchanged) |
+| `mcp_servers`, `mcp_oauth_token_storage` | `mcp.servers`, `mcp.oauth_token_storage` |
+| `skill_directories`, `enable_skills` | `skills.directories`, `skills.enabled` |
+| `custom_agents`, `custom_agents_local_only` | `agents.definitions`, `agents.local_discovery_only` |
+| `commands` | `interaction.commands` |
+| `enable_file_hooks` | `hooks.enable_repository_hooks` |
+| `enable_host_git_operations` | `git.enable_host_git_operations` |
+| `enable_on_demand_instruction_discovery` | `instructions.on_demand_discovery` |
+| `skip_custom_instructions` | `instructions.skip_custom_instructions` |
+| `enable_session_telemetry` | `github.telemetry_enabled` |
+| `enable_experimental_mode` | `experiments.enable_experimental_mode` |
+
+The "pinned because `mode="copilot-cli"`" rationale below now reads `mode="coding-agent"`: the SDK's mode-gated default helpers still fire only when `mode == "empty"`, so every value stays pinned explicitly.
 
 ### Constraints
 
@@ -488,6 +525,8 @@ The dict passed to `client.create_session()` MUST satisfy these constraints:
 | sdk-boundary:MinimalMode:MUST:16 | `memory` MUST be set to `{"enabled": False}` | Disables the SDK v1.0.2 mode-gated session-memory capability — Amplifier owns all context/memory; aligns with deny-destroy / ephemeral per-`complete()` sessions. Pinned because `mode="copilot-cli"` does not invoke the empty-mode default helper at installed v1.0.2 `_mode.py:264-276` (`_memory_default` returns `{"enabled": False}` only when `mode == "empty"`). |
 | sdk-boundary:MinimalMode:MUST:17 | `custom_agents_local_only` MUST be set to `True` | Restricts custom-agent loading to local definitions; Amplifier orchestrates agents (complements MUST:5). Pinned because `mode="copilot-cli"` does not invoke the empty-mode default helper at installed v1.0.15 `_mode.py:254-259` (`_custom_agents_local_only_default` returns `True` only when `mode == "empty"`). The non-None value is also applied by one post-create `session.options.update` RPC. |
 | sdk-boundary:MinimalMode:MUST:18 | `enable_experimental_mode` MUST be set to `False` | Disables SDK experimental features; Amplifier needs a stable runtime surface. Pinned because `mode="copilot-cli"` does not invoke the empty-mode default helper at installed v1.0.15 `_mode.py:262-267` (`_enable_experimental_mode_default` returns `False` only when `mode == "empty"`); otherwise the runtime decides. |
+| sdk-boundary:MinimalMode:MUST:20 | `skip_custom_instructions` MUST be set to `True` | Stops the runtime from loading `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md` into the prompt. The SDK defaults it only when `mode == "empty"`; under `mode="coding-agent"` a request without a system message surfaced those files. Requests that carry a system message (`mode="replace"`) were never affected. |
+| sdk-boundary:MinimalMode:MUST:19 | A `complete()` run from a working directory holding agent-instruction and skill files (`AGENTS.md`, `.github/copilot-instructions.md`, `CLAUDE.md`, `.claude/skills`, `.agents/skills`) MUST NOT surface their content | Copilot is a plain model pipe and Amplifier is the only harness. The pins above are the mechanism; this is the end-to-end guard, so a runtime that starts loading repository context on its own fails on the next SDK bump. |
 
 ### Test Anchors
 
@@ -511,8 +550,14 @@ The dict passed to `client.create_session()` MUST satisfy these constraints:
 | `sdk-boundary:MinimalMode:MUST:16` | memory disabled | `tests/test_sdk_boundary_contract.py::TestMinimalModeConfig::test_memory_disabled` |
 | `sdk-boundary:MinimalMode:MUST:17` | custom agents local-only | `tests/test_sdk_boundary_contract.py::TestMinimalModeConfig::test_custom_agents_local_only_enabled` |
 | `sdk-boundary:MinimalMode:MUST:18` | experimental mode disabled | `tests/test_sdk_boundary_contract.py::TestMinimalModeConfig::test_enable_experimental_mode_disabled` |
+| `sdk-boundary:MinimalMode:MUST:20` | custom instructions skipped | `tests/test_sdk_boundary_contract.py::TestMinimalModeConfig::test_skip_custom_instructions_enabled` |
+| `sdk-boundary:MinimalMode:MUST:19` | no ambient repository context (live) | `tests/test_live_smoke.py::TestNoAmbientHarnessContext::test_complete_ignores_instruction_and_skill_files_in_cwd` |
 
 ### Out of scope (mode-gated defaults not pinned)
+
+Flat kwarg names and `_mode.py` / `client.py` offsets in this subsection are the
+historical (b10 to v1.0.15) record; at SDK 2.0.6 the same options live under the
+grouped paths in the mapping table above, and the conclusions are unchanged.
 
 The 12 pins above cover every SDK mode-gated capability default reached through
 `create_session` — the `_<kwarg>_default(mode, supplied)` helpers in b10
@@ -534,7 +579,11 @@ defaults are deliberately NOT pinned:
   non-empty, so the SDK already sends one `session.options.update` per session
   (carrying only `customAgentsLocalOnly`); pinning these two would add fields
   to that RPC, not a new round-trip. They remain unpinned because neither has
-  a mode-gated `_<kwarg>_default` helper.
+  a mode-gated `_<kwarg>_default` helper. At SDK 2.0.6 the same patch also
+  carries `instructions.skip_custom_instructions` (pinned by MUST:20 because
+  the MUST:19 canary measured a leak) and `skills.included_builtin_skills`
+  (empty-mode default `[]`, not pinned: no leak measured, and
+  `skills.enabled=False` already keeps skills off).
 - **`mcp_oauth_token_storage` on `resume_session`** — `resume_session`
   (b10 `client.py:2117`) carries the same independent emit at
   `client.py:2429-2431`, but the provider creates sessions only via
@@ -557,27 +606,24 @@ defaults are deliberately NOT pinned:
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:ImportQuarantine:MUST:6` | Direct imports for pinned SDK version — no fallback chains (`CopilotClient` from `copilot` root [defined in `copilot.client`, re-exported at root, keyword-only `__init__` per `SDKSurface:MUST:8`]; `ModelLimitsOverride` and `ModelCapabilitiesOverride` from `copilot` root; `PermissionRequestResult` from `copilot.session` as a type alias; `PermissionDecisionReject` from `copilot.generated.rpc` because `PermissionDecision` variants are not re-exported at the package root). |
-| `sdk-boundary:ImportQuarantine:MUST:7` | `copilot.generated.*` imports are restricted to `sdk_adapter/_imports.py`, limited to non-root-reexported SDK variant classes, and marked with upstream re-export debt. |
+| `sdk-boundary:ImportQuarantine:MUST:6` | Direct imports for pinned SDK version — no fallback chains (`CopilotClient`, `RuntimeConnection`, `ModelCapabilitiesOverride` from the `copilot` root [keyword-only `CopilotClient.__init__` per `SDKSurface:MUST:8`]; `PermissionRequestResult` from `copilot.session` as a type alias; `PermissionDecisionReject`, `ModelCapabilitiesOverrideLimits`, `ModelsListRequest` from `copilot.rpc`). |
+| `sdk-boundary:ImportQuarantine:MUST:7` | No import of `copilot.generated.*` or `copilot._generated` anywhere; guarded by `tests/test_sdk_boundary_quarantine.py::test_private_generated_package_is_never_imported`. |
 | `sdk-boundary:ImportQuarantine:MUST:8` | SDK constructor calls encapsulated in _imports.py via factory (make_permission_denied); client.py expresses intent only |
 
-### SDKSurface (v1.0.0b10 shape pins)
+### SDKSurface (SDK 2.0.6 shape pins)
 
-These anchors pin specific shapes of the SDK v1.0.0b10 public surface that the
-provider's stubs (`typings/copilot/`) and translation code rely on. A test
+These anchors pin specific shapes of the SDK public surface that the
+provider's translation code relies on. A test
 under each anchor lives in `tests/test_sdk_assumptions.py::TestSDKImportAssumptions`
 and turns red if the live SDK surface drifts.
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:SDKSurface:MUST:1` | `copilot.session.PermissionRequestResult` is the type alias `PermissionDecision \| PermissionNoResult` (b10 `session.py:275`) — NOT a constructor; callers MUST NOT invoke `PermissionRequestResult(kind=...)`. Permission-denial intent is expressed via `copilot.generated.rpc.PermissionDecisionReject()` (b10 `generated/rpc.py:10054`); `kind` is a codegen `ClassVar` and MUST NOT be passed by callers. Default `feedback=None` is omitted from `to_dict()` — equivalent to the previous silent-reject behavior. |
-| `sdk-boundary:SDKSurface:MUST:2` | `copilot.session.ReasoningEffort` is the same object (identity, not just equal) as `copilot.client.ReasoningEffort` |
-| `sdk-boundary:SDKSurface:MUST:3` | `copilot.ModelSupportsOverride` is a dataclass with field tuple `("vision", "reasoning_effort")`, all defaults `None` |
-| `sdk-boundary:SDKSurface:MUST:4` | `copilot.ModelVisionLimitsOverride` is a dataclass with field tuple `("supported_media_types", "max_prompt_images", "max_prompt_image_size")`, all defaults `None` |
-| `sdk-boundary:SDKSurface:MUST:5` | `copilot.session.CopilotSession.workspace_path` is a `functools.cached_property` |
-| `sdk-boundary:SDKSurface:MUST:6` | `copilot.session.CopilotSession.send` accepts exactly the kwargs `{"prompt", "attachments", "source", "mode", "agent_mode", "request_headers", "display_prompt", "response_schema"}` (positional `prompt`, seven keyword-only: `attachments`, `source`, `mode`, `agent_mode`, `request_headers`, `display_prompt`, `response_schema`) per v1.0.15 `session.py:L1759-L1770`, so the test mock signature in `tests/fixtures/sdk_mocks.py` and the provider call sites in `sdk_adapter/client.py` stay synchronised with the live SDK. `agent_mode` is the `Literal["interactive", "plan", "autopilot", "shell"] | None` UI-mode kwarg added in b9; `display_prompt` is the `str | None` UI-display-only kwarg added in b10 (lets callers send a separate display string from the actual prompt); `source` (message provenance) and `response_schema` (per-run structured-output schema) were added in v1.0.15, and the provider passes neither (both default to `None`, omitted from the wire). |
-| `sdk-boundary:SDKSurface:MUST:7` | `copilot.client.ModelBilling.from_dict` tolerates the live GitHub server shape — a payload with `restricted_to` and `token_prices` but no `multiplier` — without raising. `multiplier` MUST remain optional (`float \| None`, no invented default), so `list_models()` does not abort the whole batch on the first billing-carrying model. |
-| `sdk-boundary:SDKSurface:MUST:8` | `copilot.CopilotClient.__init__` is keyword-only and accepts at least the keywords `{connection, working_directory, log_level, env, github_token, base_directory, use_logged_in_user, telemetry, session_fs, session_idle_timeout_seconds, enable_remote_sessions, on_list_models, mode}` (b10 `client.py:1073-1089`). An introspection test in `tests/test_sdk_assumptions.py::TestSDKImportAssumptions` MUST fail loudly on drift. |
+| `sdk-boundary:SDKSurface:MUST:1` | `copilot.session.PermissionRequestResult` is the type alias `PermissionDecision \| PermissionNoResult` — NOT a constructor; callers MUST NOT invoke `PermissionRequestResult(kind=...)`. Permission-denial intent is expressed via `copilot.rpc.PermissionDecisionReject()`; `kind` is a codegen `ClassVar` and MUST NOT be passed by callers. Default `feedback=None` is omitted from `to_dict()` — equivalent to the previous silent-reject behavior. |
+| `sdk-boundary:SDKSurface:MUST:3` | The override dataclasses the provider constructs keep their shape: `copilot.ModelCapabilitiesOverride` has a `limits` field and `copilot.rpc.ModelCapabilitiesOverrideLimits` has `max_output_tokens`. `CopilotClient.__init__` is keyword-only. |
+| `sdk-boundary:SDKSurface:MUST:6` | `copilot.session.CopilotSession.send` accepts exactly the kwargs `{"prompt", "attachments", "source", "mode", "agent_mode", "request_headers", "display_prompt", "response_schema", "client_turn_id", "max_tool_turns"}` (positional `prompt`, nine keyword-only: `attachments`, `source`, `mode`, `agent_mode`, `request_headers`, `display_prompt`, `client_turn_id`, `response_schema`, `max_tool_turns`) per v2.0.6 `session.py`, so the test mock signature in `tests/fixtures/sdk_mocks.py` and the provider call sites in `sdk_adapter/client.py` stay synchronised with the live SDK. `agent_mode` is the `Literal["interactive", "plan", "autopilot", "shell"] | None` UI-mode kwarg added in b9; `display_prompt` is the `str | None` UI-display-only kwarg added in b10 (lets callers send a separate display string from the actual prompt); `source` (message provenance) and `response_schema` (per-run structured-output schema) were added in v1.0.15, `client_turn_id` (opaque per-turn correlation ID) in v1.0.35, and `max_tool_turns` (per-run tool-turn cap) in v2.0. The provider passes `response_schema` when the request asks for a JSON schema (`provider-protocol:complete:MUST:19`) and `attachments` when it has any; the rest default to `None` and are omitted from the wire. |
+| `sdk-boundary:SDKSurface:MUST:7` | `copilot.rpc.ModelBilling.from_dict` tolerates the live GitHub server shape — a payload with `tokenPrices` but no `multiplier` (and no `restricted_to`) — without raising. `multiplier` MUST remain optional (`float \| None`, no invented default), so `list_models()` does not abort the whole batch on the first billing-carrying model. |
+| `sdk-boundary:SDKSurface:MUST:8` | `copilot.CopilotClient.__init__` is keyword-only and accepts at least the keywords `{mode, runtime, observability, github}` (`mode` has no default, so the provider always passes it). `RuntimeConnection.for_spawned_stdio(env=..., base_directory=...)` builds the spawned runtime. Tests in `tests/test_sdk_assumptions.py::TestSDKImportAssumptions` MUST fail loudly on drift. |
 
 ### Types
 
@@ -612,12 +658,13 @@ and turns red if the live SDK surface drifts.
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:Config:MUST:1` | available_tools set to Amplifier tool names allowlist (or empty list if no tools) |
+| `sdk-boundary:Config:MUST:1` | tools.available_tools set to Amplifier tool names allowlist (or empty list if no tools) |
 | `sdk-boundary:Config:MUST:2` | system_message mode is replace |
-| `sdk-boundary:Config:MUST:3` | on_permission_request always set |
-| `sdk-boundary:Config:MUST:4` | streaming is true |
-| `sdk-boundary:Config:MUST:5` | deny hook passed via session_config["hooks"] at creation time |
-| `sdk-boundary:Config:MUST:6` | no unknown keys in config |
+| `sdk-boundary:Config:MUST:3` | permissions.on_request always set |
+| `sdk-boundary:Config:MUST:4` | events.streaming is true |
+| `sdk-boundary:Config:MUST:5` | deny hook passed via hooks.handlers.on_pre_tool_use at creation time |
+| `sdk-boundary:Config:MUST:6` | no options outside the SDK's grouped `create_session` surface |
+| `sdk-boundary:Config:MUST:7` | every `create_session` option is set by the provider or waived with a named reason (`tests/test_sdk_boundary_contract.py::TestCreateSessionOptionClassification`) |
 
 ### Model Discovery
 
@@ -626,17 +673,20 @@ and turns red if the live SDK surface drifts.
 | `sdk-boundary:ModelDiscovery:MUST:1` | Fetches from SDK typed rpc.models.list() API |
 | `sdk-boundary:ModelDiscovery:MUST:2` | Translates SDK → CopilotModelInfo |
 | `sdk-boundary:ModelDiscovery:MUST:3` | Translates CopilotModelInfo → amplifier_core.ModelInfo |
+| `sdk-boundary:ModelDiscovery:MUST:5` | Unknown catalog limits are `0`, never invented; only SDK-reported flags are advertised |
+| `sdk-boundary:ModelDiscovery:MUST:7` | Translates catalog prices to `ModelPricing` / `pricing_details` |
 | `sdk-boundary:ModelDiscovery:MUST_NOT:1` | No hardcoded model lists |
 
-### SDK API Assumptions (SDK v1.0.0b10)
+### SDK API Assumptions (SDK 2.0.6)
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:Session:MUST:1` | SDK CopilotClient.create_session() accepts kwargs (model=, streaming=, on_permission_request=, hooks=) |
+| `sdk-boundary:Session:MUST:1` | SDK CopilotClient.create_session() accepts grouped options (model=, events=, permissions=, hooks=, tools=, inference=) |
 | `sdk-boundary:Lifecycle:MUST:1` | SDK CopilotClient has async start() and stop() lifecycle methods |
-| `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts `github_token` as a keyword-only constructor argument (b10 `client.py:1073-1089`, wired to `COPILOT_SDK_AUTH_TOKEN` env at `client.py:3189`). |
+| `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts the token as `github={"token": ...}` on its keyword-only constructor. |
 | `sdk-boundary:Auth:MUST:2` | Token resolution follows SDK priority order; empty string treated as absent |
-| `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as the `github_token` kwarg to CopilotClient. b10 keeps the direct-kwarg surface (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as `github={"token": ...}` to CopilotClient (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:4` | A `github_token` in provider config is bound to that provider instance's client (including the disposable constructor path) and wins over environment tokens; the provider MUST NOT write it into `os.environ`. |
 | `sdk-boundary:Events:MUST:1` | Provider uses session.on() + session.send(prompt, attachments=...) pattern |
 | `sdk-boundary:Send:MUST:1` | session.send(prompt: str, attachments=...) replaces send({"prompt":...}) |
 | `sdk-boundary:Models:MUST:1` | SDK `CopilotClient.rpc.models.list(ModelsListRequest())` returns typed models with explicit `capabilities.limits.max_output_tokens` |
@@ -651,7 +701,7 @@ Model discovery MUST fetch models dynamically from the SDK backend. The provider
 
 ### MUST Constraints
 
-1. **MUST** fetch models from SDK's public typed `rpc.models.list()` API; `CopilotClient.list_models()` loses the advertised output limit. Canonical provider listing MUST use `force_refresh=True`: every call issues a typed RPC under the existing wrapper lock without reading or warming any inventory cache. The wrapper's legacy no-argument cache remains separate.
+1. **MUST** fetch models from SDK's public typed `rpc.models.list()` API. `CopilotClient.list_models()` returns the same limits since SDK 1.0.29 but memoizes internally, so it cannot serve the `force_refresh` probe. Canonical provider listing MUST use `force_refresh=True`: every call issues a typed RPC under the existing wrapper lock without reading or warming any inventory cache. The wrapper's legacy no-argument cache remains separate.
 2. **MUST** translate SDK typed `Model` to domain `CopilotModelInfo` (isolation layer)
 3. **MUST** translate `CopilotModelInfo` to `amplifier_core.ModelInfo` (kernel contract)
 4. **MUST NOT** use hardcoded model lists in production code
@@ -661,6 +711,14 @@ Model discovery MUST fetch models dynamically from the SDK backend. The provider
    Preserve advertised output limits.
 6. **MUST** retain cancellation, initialization readiness, bounded exactly-once
    close of a stalled startup, and external SDK client ownership.
+7. **MUST** translate `billing.token_prices` to `ModelPricing` in the adapter:
+   USD per million tokens at list price (SDK prices are AI credits per
+   `batch_size` tokens; the credit rate is `BillingPolicy`). A `long_context`
+   block with identical rates is not a tier. A tier with different rates uses
+   the default `max_prompt_tokens` as its threshold. A model with a single
+   cache-write price reports it for both cache-write columns. A missing,
+   partial or thresholdless price set is `None`; a price is never inferred.
+   Promotional discounts are not applied.
 
 ### Type Translation Chain
 
@@ -693,8 +751,9 @@ class CopilotModelInfo:
     max_output_tokens: int
     supports_vision: bool = False
     supports_reasoning_effort: bool = False
-    context_window_default: int = 0   # prompt budget: billing.token_prices.context_max OR limits.max_prompt_tokens OR static; 0 => use context_window
-    context_window_long: int = 0      # long-tier prompt budget: billing.token_prices.long_context.context_max OR context_window_default; 0 => no long tier
+    context_window_default: int = 0   # prompt budget: billing.token_prices.max_prompt_tokens OR limits.max_prompt_tokens OR static; 0 => use context_window
+    context_window_long: int = 0      # long-tier prompt budget: billing.token_prices.long_context.max_prompt_tokens OR context_window_default; 0 => no long tier
+    pricing: ModelPricing | None = None  # list prices from billing.token_prices (USD per million); None => unknown
 
 # context_window_default / context_window_long are populated from SDK billing.
 # Old 1.0 caches are invalidated because they lack reliable output limits.
@@ -721,6 +780,8 @@ max_output_tokens = capabilities.limits.max_output_tokens
 | `sdk-boundary:ModelDiscovery:MUST:1` | Fetches from SDK API | `test_models.py::test_fetch_calls_sdk_list_models` |
 | `sdk-boundary:ModelDiscovery:MUST:2` | Translates SDK → CopilotModelInfo | `test_models.py::test_copilot_model_to_internal_extracts_limits` |
 | `sdk-boundary:ModelDiscovery:MUST:3` | Translates CopilotModelInfo → amplifier_core.ModelInfo | `test_models.py::test_to_amplifier_model_info_maps_all_fields` |
+| `sdk-boundary:ModelDiscovery:MUST:5` | Unknown limits are `0` | `test_model_listing.py::test_missing_limits_do_not_become_fabricated_catalog_values` |
+| `sdk-boundary:ModelDiscovery:MUST:7` | Translates catalog prices | `test_models.py::TestCatalogPricing` |
 | `sdk-boundary:ModelDiscovery:MUST_NOT:1` | No hardcoded lists | `test_models.py::test_no_hardcoded_model_list` |
 
 ---
@@ -869,23 +930,25 @@ The provider MUST resolve auth tokens from environment variables in the official
 1. **MUST** scan environment variables in this exact order: `COPILOT_AGENT_TOKEN`, `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`
 2. **MUST** treat an empty string token as absent — resolution MUST continue to the next candidate
 3. **MUST** return `None` when no non-empty token is found in any variable
-4. **MUST** pass an explicitly-resolved token as the `github_token` kwarg to `CopilotClient`
+4. **MUST** pass an explicitly-resolved token as `github={"token": ...}` to `CopilotClient`
 5. **MUST NOT** silently ignore an explicit token under any circumstance, including when `SKIP_SDK_CHECK` is set
 6. **MUST NOT** fall through to default/ambient SDK authentication when an explicit token is present but cannot be applied
+7. **MUST** bind a `github_token` from provider config to the instance's own client, taking precedence over the environment scan, and **MUST NOT** mutate `os.environ` (a second instance with a different token must not inherit it)
 
 ### Rationale
 
 - **Priority order**: Agent-mode tokens (`COPILOT_AGENT_TOKEN`) take highest precedence; GitHub Actions tokens (`GITHUB_TOKEN`) are lowest. This matches the SDK's documented auth hierarchy.
 - **Empty-string fallthrough**: Prevents treating declared-but-empty env vars as valid tokens.
-- **Direct token wiring**: b10 passes `github_token` directly to `CopilotClient` and then to `COPILOT_SDK_AUTH_TOKEN` (`client.py:3189`). The security guarantee is structural: there is no intermediate config object that can be absent while token resolution succeeds.
+- **Direct token wiring**: the token is passed directly to `CopilotClient` as `github={"token": ...}`. The security guarantee is structural: there is no intermediate config object that can be absent while token resolution succeeds.
 
 ### Test Anchors
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts `github_token` as a keyword-only constructor argument (b10 `client.py:1073-1089`, wired to `COPILOT_SDK_AUTH_TOKEN` env at `client.py:3189`). |
+| `sdk-boundary:Auth:MUST:1` | SDK CopilotClient accepts the token as `github={"token": ...}` on its keyword-only constructor. |
 | `sdk-boundary:Auth:MUST:2` | Token resolution follows SDK priority order; empty string treated as absent |
-| `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as the `github_token` kwarg to CopilotClient. b10 keeps the direct-kwarg surface (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:3` | An explicitly-resolved token MUST be passed as `github={"token": ...}` to CopilotClient (no intermediate config object that could silently drop the token); the only residual fail-closed sentinel is the test-mode case where CopilotClient itself is unavailable (`SKIP_SDK_CHECK` + pytest), which raises ConfigurationError to prevent silent fall-through to ambient auth. |
+| `sdk-boundary:Auth:MUST:4` | A `github_token` in provider config is bound to that provider instance's client (including the disposable constructor path) and wins over environment tokens; the provider MUST NOT write it into `os.environ`. |
 
 ---
 
@@ -902,24 +965,17 @@ The provider MUST resolve auth tokens from environment variables in the official
 
 ## Binary Resolution
 
-The provider MUST locate and execute the Copilot CLI binary across all supported platforms.
+The Copilot runtime binary is owned by the SDK. The 2.0 wheel is pure Python and
+ships no `copilot/bin`; on first client start the SDK downloads, verifies and
+marks the runtime executable (cached under `~/.cache/copilot-sdk`). The provider
+no longer locates the binary or repairs permissions.
 
 ### MUST Constraints
 
-1. **MUST** detect platform (Windows/macOS/Linux) at runtime via `sys.platform`
-2. **MUST** locate SDK binary via `importlib.util.find_spec()` — NOT by importing the SDK
-3. **MUST** use platform-appropriate binary name (`copilot` vs `copilot.exe`)
-4. **MUST** prefer SDK-bundled binary over PATH lookup
-5. **MUST** fall back to PATH when SDK binary unavailable
-6. **MUST** set execute permission (`S_IXUSR|S_IXGRP`, NOT `S_IXOTH`) on Unix
-7. **MUST** be no-op for permissions on Windows
-8. **MUST** raise if binary not found (mount() signals failure, not opt-out)
-9. **MUST** verify execute permission persisted (post-`chmod` `stat()`) and fail
-   with `ProviderUnavailableError` BEFORE subprocess launch when the filesystem
-   silently discards mode bits (e.g. NTFS via WSL `/mnt/` without DrvFs
-   `metadata`, some FUSE drivers, network-share mounts). Diagnostic message
-   MUST be platform-aware (WSL hint vs generic Unix hint vs Windows defensive)
-   and MUST include the binary path for actionability.
+1-9. **Retired in v1.17.** They covered platform detection, SDK-bundled binary
+   lookup, PATH fallback and the pre-start execute-permission check, all of
+   which acted on a bundled binary that no longer exists. The numbers are not
+   reused.
 10. **MUST** preserve typed amplifier-core errors (`ConfigurationError`,
     `ProviderUnavailableError`) raised inside the session-creation try block —
     they MUST NOT be re-translated by the catchall `Exception` handler.
@@ -932,15 +988,6 @@ The provider MUST locate and execute the Copilot CLI binary across all supported
 
 | Anchor | Clause |
 |--------|--------|
-| `sdk-boundary:BinaryResolution:MUST:1` | Platform detection |
-| `sdk-boundary:BinaryResolution:MUST:2` | find_spec not import |
-| `sdk-boundary:BinaryResolution:MUST:3` | Binary name selection |
-| `sdk-boundary:BinaryResolution:MUST:4` | SDK binary preferred |
-| `sdk-boundary:BinaryResolution:MUST:5` | PATH fallback |
-| `sdk-boundary:BinaryResolution:MUST:6` | Execute permission |
-| `sdk-boundary:BinaryResolution:MUST:7` | Windows no-op |
-| `sdk-boundary:BinaryResolution:MUST:8` | Raises if binary not found (mount() failure, not opt-out) |
-| `sdk-boundary:BinaryResolution:MUST:9` | Verified execute permission + platform-aware diagnostic |
 | `sdk-boundary:BinaryResolution:MUST:10` | Typed amplifier-core errors not re-translated |
 
 ---

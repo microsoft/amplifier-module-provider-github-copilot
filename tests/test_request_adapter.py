@@ -600,6 +600,26 @@ class TestBuildResponsePayloadForObservability:
         # Should be 0, not 18 (length of "raw string content")
         assert result["content_block_count"] == 0
 
+    def test_payload_never_carries_message_content(self) -> None:
+        """Contract: observability:Debug:MUST:4
+
+        Reconstruction consumers read raw.content, but the raw response is counts
+        and lengths only; message text must not leak into events.
+        """
+        from amplifier_module_provider_github_copilot.request_adapter import (
+            build_response_payload_for_observability,
+        )
+
+        class MockResponse:
+            text = "PRIVATE-ANSWER"
+            content = [{"type": "text", "text": "PRIVATE-ANSWER"}]
+            finish_reason = "stop"
+
+        result = build_response_payload_for_observability(response=MockResponse(), tool_calls=0)
+
+        assert set(result) == {"text_length", "content_block_count", "tool_calls", "finish_reason"}
+        assert "PRIVATE-ANSWER" not in str(result)
+
 
 # ============================================================================
 # Security: Prompt injection prevention

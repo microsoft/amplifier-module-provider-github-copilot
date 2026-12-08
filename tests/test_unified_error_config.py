@@ -42,7 +42,7 @@ class TestUnifiedErrorConfigLoading:
         config = load_error_config(config_path)
 
         # Exact count from errors.yaml (17 mappings)
-        assert len(config.mappings) == 17
+        assert len(config.mappings) == 18
 
         # At least one mapping must have non-empty context_extraction (parsing verified)
         mappings_with_ctx = [m for m in config.mappings if m.context_extraction]
@@ -73,7 +73,7 @@ class TestUnifiedErrorConfigLoading:
         config = _load_error_config_once()  # type: ignore[no-untyped-call]
 
         # Exact count from errors.yaml (17 mappings)
-        assert len(config.mappings) == 17
+        assert len(config.mappings) == 18
 
         # Verify InvalidToolCallError mapping has expected extraction patterns
         invalid_tool_mappings = [

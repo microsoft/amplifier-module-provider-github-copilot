@@ -192,10 +192,10 @@ class TestDefensiveEventConfigLoading:
         finally:
             config_path.unlink()
 
-    def test_empty_config_returns_default(self):
-        """Empty config file returns default EventConfig.
+    def test_empty_config_raises(self):
+        """An empty config would classify every event as unknown: fail loudly.
 
-        Regression guard: don't break graceful fallback behavior.
+        Contract: event-vocabulary:Config:MUST:1
         """
         with NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             f.write("")  # Empty file
@@ -203,14 +203,15 @@ class TestDefensiveEventConfigLoading:
             config_path = Path(f.name)
 
         try:
-            config = load_event_config(config_path)
-            assert isinstance(config, EventConfig)
-            assert config.bridge_mappings == {}
+            with pytest.raises(ConfigurationError, match="empty"):
+                load_event_config(config_path)
         finally:
             config_path.unlink()
 
-    def test_missing_file_returns_default(self):
-        """Missing config file returns default EventConfig."""
-        config = load_event_config("/nonexistent/path/events.yaml")
-        assert isinstance(config, EventConfig)
-        assert config.bridge_mappings == {}
+    def test_missing_file_raises(self):
+        """A missing config file fails loudly instead of dropping every event.
+
+        Contract: event-vocabulary:Config:MUST:1
+        """
+        with pytest.raises(ConfigurationError, match="not found"):
+            load_event_config("/nonexistent/path/events.yaml")

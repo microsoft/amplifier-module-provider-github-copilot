@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+from collections.abc import Mapping
 from enum import Enum
 from types import SimpleNamespace
 from typing import Any, assert_never, cast
+
+from amplifier_core import Degradation
 
 # Single canonical import for ConfigurationError. Convention from config_loader.py
 # / models.py / streaming.py: top-level only, never re-imported in function bodies.
@@ -38,11 +42,9 @@ logger = logging.getLogger(__name__)
 # Provider reasoning-effort levels in ascending intensity order. Single source
 # of truth shared by the request-path fallback allowlist below and the
 # provider's reasoning_effort ConfigField choices (kept in sync by
-# test_reasoning_effort_choices_match_levels). Superset of the v1.0.15 SDK
-# ReasoningEffort Literal {low,medium,high,xhigh,max}: the live list_models
-# endpoint additionally advertises "none", which the v1.0.15 SDK Literal does
-# not enumerate. Membership is pinned by the SDK-superset test in
-# tests/test_sdk_assumptions.py.
+# test_reasoning_effort_choices_match_levels). The SDK's ReasoningEffort is an
+# open str alias (v1.0.35), so this tuple is the provider's own static set and
+# also covers "none", which the live list_models endpoint advertises.
 REASONING_EFFORT_LEVELS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 
 # Fallback allowlist used when the resolved CopilotModelInfo is unavailable
@@ -51,7 +53,7 @@ _REASONING_EFFORT_FALLBACK_ALLOWLIST: frozenset[str] = frozenset(REASONING_EFFOR
 
 # Static allowlist for context_tier. Mirrors the public SDK annotation
 # ``copilot.session.ContextTier = typing.Literal["default", "long_context"]``
-# (verified against installed github-copilot-sdk 1.0.15). Unlike reasoning_effort
+# (verified against installed microsoft-copilot-sdk 2.0.6). Unlike reasoning_effort
 # there is NO per-model capability descriptor, so this membership set is the only
 # validation possible. Evergreen note: if the SDK Literal grows a tier, update
 # this frozenset — pinned by test_context_tier.TestSDKSourceShape.
@@ -286,10 +288,70 @@ def _repair_tool_sequence(
     return repaired, repair_count
 
 
+def request_timeout_seconds(request: Any) -> float | None:
+    """Per-call deadline from ``ChatRequest.timeout``; None when not set.
+
+    A number that cannot be a deadline (<= 0, not finite) is a caller bug and
+    raises, symmetric with the other pre-flight request checks. A non-number is
+    treated as unset (the typed field already rejects it).
+
+    Contract: provider-protocol:complete:MUST:18
+    """
+    timeout = getattr(request, "timeout", None)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ConfigurationError(
+            "timeout must be a positive, finite number of seconds.",
+            provider=PROVIDER_ID,
+        )
+    return float(timeout)
+
+
+def response_format_plan(request: Any) -> tuple[dict[str, Any] | None, Degradation | None]:
+    """Map ``ChatRequest.response_format`` to the SDK per-send schema.
+
+    Returns ``(schema, degradation)``. A JSON-schema format is enforced through
+    the schema. JSON-object mode carries no schema, so it cannot be enforced:
+    the call runs as plain text and the response is marked degraded. Text or
+    unset needs nothing.
+
+    Contract: provider-protocol:complete:MUST:19
+    """
+    response_format = getattr(request, "response_format", None)
+    kind = getattr(response_format, "type", None)
+    if kind == "json_schema":
+        schema = getattr(response_format, "json_schema", None)
+        if isinstance(schema, dict) and schema:
+            return cast(dict[str, Any], schema), None
+        kind = "json_schema (empty)"
+    if kind in ("json", "json_schema (empty)"):
+        return None, Degradation(
+            requested=str(kind),
+            actual="text",
+            reason="Copilot SDK enforces only a JSON schema; output format is not guaranteed.",
+        )
+    return None, None
+
+
+def _tool_choice_is_none(tool_choice: Any) -> bool:
+    """True when ChatRequest.tool_choice asks for a tool-free turn."""
+    if isinstance(tool_choice, dict):
+        tool_choice = tool_choice.get("type")
+    return tool_choice == "none"
+
+
+def _str_option(options: Mapping[str, Any], key: str) -> str | None:
+    """Non-empty string option, else None."""
+    value = options.get(key)
+    return value if isinstance(value, str) and value else None
+
+
 def convert_chat_request(
     request: Any,
     *,
     default_model: str | None = None,
+    options: Mapping[str, Any] | None = None,
 ) -> CompletionRequest:
     """Convert kernel ChatRequest to internal CompletionRequest.
 
@@ -297,10 +359,13 @@ def convert_chat_request(
     Contract: provider-protocol:complete:MUST:7 — Extract images from last user message
     Contract: provider-protocol:complete:MUST:8 — Include attachments in request
     Contract: provider-protocol:complete:MUST:9 — Repair malformed tool sequences
+    Contract: provider-protocol:complete:MUST:17 — public complete() kwargs
 
     Args:
         request: Kernel ChatRequest (or CompletionRequest passthrough).
         default_model: Default model to use if not specified in request.
+        options: Public ``complete()`` kwargs (``model``, ``reasoning_effort``,
+            ``extended_thinking``). A typed request field wins when also set.
 
     Returns:
         CompletionRequest suitable for SDK execution.
@@ -308,6 +373,8 @@ def convert_chat_request(
     # Passthrough if already CompletionRequest
     if isinstance(request, CompletionRequest):
         return request
+
+    options = options or {}
 
     messages: list[Any] = getattr(request, "messages", [])
 
@@ -325,8 +392,12 @@ def convert_chat_request(
     prompt = _extract_prompt_from_messages(repaired_messages)
 
     # Extract model and tools
-    model = getattr(request, "model", None) or default_model
+    model = getattr(request, "model", None) or _str_option(options, "model") or default_model
     tools = getattr(request, "tools", []) or []
+    # Contract: provider-protocol:complete:MUST:16 — tool_choice "none" offers no tools;
+    # the messages (including tool history) still reach the prompt.
+    if _tool_choice_is_none(getattr(request, "tool_choice", None)):
+        tools = []
 
     # Extract attachments from last user message (images only)
     # Contract: sdk-boundary:ImagePassthrough:MUST:1
@@ -349,6 +420,10 @@ def convert_chat_request(
     # None` semantics. Non-str non-None raises: kernel ChatRequest types this
     # field as `str | None`, so other types are caller bugs that must surface.
     raw_reasoning_effort = getattr(request, "reasoning_effort", None)
+    if raw_reasoning_effort is None or raw_reasoning_effort == "":
+        raw_reasoning_effort = options.get("reasoning_effort")
+    # extended_thinking is accepted but never maps to an effort: callers send it on
+    # ordinary turns, so mapping it would override the operator's configured effort.
     if raw_reasoning_effort is None or raw_reasoning_effort == "":
         reasoning_effort: str | None = None
     elif isinstance(raw_reasoning_effort, str):
@@ -413,15 +488,14 @@ def _check_effort_shape(reasoning_effort: str, model_id: str) -> str:
 
     The gate keys off the provider fallback allowlist
     (``_REASONING_EFFORT_FALLBACK_ALLOWLIST`` == ``REASONING_EFFORT_LEVELS``:
-    ``none, low, medium, high, xhigh, max``), which is intentionally wider than
-    the SDK's ``ReasoningEffort`` Literal (``low, medium, high, xhigh``). Any
+    ``none, low, medium, high, xhigh, max``). The SDK's ``ReasoningEffort`` is an
+    open ``str`` alias, so this allowlist is the only static check. Any
     token outside that allowlist (mixed-case ``"High"``, typos, novel values,
     overlong strings) is rejected here regardless of model_info presence, so the
     contract's mixed-case rejection clause holds even when
-    ``supported_reasoning_efforts`` is empty. Allowlisted values that are not in
-    the SDK Literal (``none``, ``max``) pass this shape gate and are forwarded,
-    deferred to the backend / ``errors.yaml`` P4 backstop rather than rejected
-    here.
+    ``supported_reasoning_efforts`` is empty. Allowlisted values the model may
+    still refuse are forwarded, deferred to the backend / ``errors.yaml`` P4
+    backstop rather than rejected here.
 
     Returns:
         The redacted-safe rendering of the value, for reuse in later log and
@@ -527,7 +601,7 @@ def _resolve_effort(
     # The resolved model's advertised capability is authoritative and may WIDEN
     # ALLOWLIST acceptance beyond the static fallback set: a token the live
     # endpoint advertises via list_models (e.g. "minimal" for gemini-3.5-flash,
-    # outside the SDK v1.0.15 literal) is accepted verbatim. Trust boundary:
+    # outside the static fallback set) is accepted verbatim. Trust boundary:
     # supported_reasoning_efforts is backend-sourced (SDK list_models, persisted
     # through the on-disk model_cache), never caller-derived. Widening relaxes
     # only membership, NEVER lexical shape: the value must still match the

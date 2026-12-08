@@ -13,16 +13,15 @@ The full test suite (1100+ tests) takes ~2 minutes. This smoke test runs in
 ~5 seconds and validates the critical path:
 
   1. Provider initializes correctly
-  2. SDK binary is found (cross-platform: Windows .exe vs Unix)
-  3. SDK authenticates successfully (via copilot credentials)
-  4. list_models() returns available models
-  5. Provider closes cleanly
+  2. SDK authenticates successfully (via copilot credentials)
+  3. list_models() returns available models
+  4. Provider closes cleanly
 
 When to Use
 -----------
   - After pulling latest changes
-  - After modifying _platform.py, sdk_adapter/client.py, or provider.py
-  - After upgrading github-copilot-sdk
+  - After modifying sdk_adapter/client.py or provider.py
+  - After upgrading microsoft-copilot-sdk
   - Before submitting a PR
   - When debugging "it works on my machine" issues
 
@@ -85,7 +84,7 @@ async def run_smoke_test(verbose: bool = False) -> int:
     Run the smoke test suite.
 
     Args:
-        verbose: Print detailed output (model list, full SDK binary path)
+        verbose: Print detailed output (model list)
 
     Returns:
         Exit code (0 = success)
@@ -117,35 +116,7 @@ async def run_smoke_test(verbose: bool = False) -> int:
         return 1
 
     # -------------------------------------------------------------------------
-    # Test 2: Platform Detection
-    # -------------------------------------------------------------------------
-    print_header("Platform Detection")
-
-    try:
-        from amplifier_module_provider_github_copilot._platform import (
-            get_platform_info,
-            locate_cli_binary,
-        )
-
-        platform_info = get_platform_info()
-        print_status(f"Platform: {platform_info.name}", "OK")
-        print_status(f"Binary name: {platform_info.cli_binary_name}", "OK")
-
-        cli_path = locate_cli_binary()
-        if cli_path:
-            print_status(f"SDK binary found: {cli_path.name}", "OK")
-            if verbose:
-                print(f"    Full path: {cli_path}")
-        else:
-            print_status("SDK binary", "NOT FOUND", YELLOW)
-            print(f"\n{YELLOW}Warning: Copilot SDK binary not in PATH. SDK may fail.{RESET}")
-    except Exception as e:
-        print_status("Platform detection", "FAILED", RED)
-        if verbose:
-            print(f"    Error: {e}")
-
-    # -------------------------------------------------------------------------
-    # Test 3: List Models (SDK Call)
+    # Test 2: List Models (SDK Call)
     # -------------------------------------------------------------------------
     print_header("SDK Connection (list_models)")
 
@@ -178,14 +149,13 @@ async def run_smoke_test(verbose: bool = False) -> int:
 
     # NOTE: Completion test is skipped because it requires amplifier-foundation
     # and ChatRequest construction. The list_models() test validates:
-    #   ✓ SDK binary discovery (cross-platform)
-    #   ✓ SDK authentication (via copilot credentials)
+    #   ✓ SDK runtime startup and authentication (via copilot credentials)
     #   ✓ Network connectivity to Copilot service
     #   ✓ Provider lifecycle (init → operation → close)
     # For full completion testing, run: pytest tests/test_provider.py -v
 
     # -------------------------------------------------------------------------
-    # Test 4: Clean Shutdown
+    # Test 3: Clean Shutdown
     # -------------------------------------------------------------------------
     print_header("Cleanup")
 

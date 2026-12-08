@@ -231,7 +231,7 @@ class TestToolSuppression:
             pass
 
         assert len(create_session_kwargs) == 1
-        session_tools = create_session_kwargs[0].get("tools", [])
+        session_tools = create_session_kwargs[0]["tools"].get("definitions", [])
         assert session_tools, (
             "No tools forwarded to SDK session — deny-destroy:ToolSuppression:MUST:2 violated"
         )
@@ -270,5 +270,5 @@ class TestToolSuppression:
 
         assert len(create_session_kwargs) == 1
         # MUST have available_tools key set to empty list (blocks SDK built-ins)
-        assert "available_tools" in create_session_kwargs[0]
-        assert create_session_kwargs[0]["available_tools"] == []
+        assert "available_tools" in create_session_kwargs[0]["tools"]
+        assert create_session_kwargs[0]["tools"]["available_tools"] == []

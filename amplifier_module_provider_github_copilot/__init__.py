@@ -12,7 +12,7 @@ Contract: contracts/provider-protocol.md
 
 from __future__ import annotations
 
-# Eager dependency check: ensure github-copilot-sdk is installed.
+# Eager dependency check: ensure microsoft-copilot-sdk is installed.
 # All SDK imports in this module are lazy (inside function bodies) so the module
 # would otherwise import successfully without the SDK. That tricks Amplifier's
 # provider discovery into thinking the module is fully functional, which prevents
@@ -44,26 +44,17 @@ _SKIP_SDK_CHECK = _os.environ.get("SKIP_SDK_CHECK") and is_pytest_running()
 
 
 def _check_sdk_version(version_str: str) -> None:
-    """Raise ImportError if the SDK version does not satisfy the support floor (>=1.0.0).
+    """Raise ImportError if the SDK version does not satisfy the support floor (>=2.0.0).
 
-    The floor is a SUPPORT-POLICY floor set at the GA line (``>=1.0.0``): pre-GA
-    beta SDKs (``1.0.0bN``, ``1.0.0rcN``) are no longer supported and are
-    rejected here at import time so the user gets an actionable reinstall
-    message instead of a deferred failure.
+    The floor is the first ``microsoft-copilot-sdk`` release. The adapter calls
+    ``CopilotClient(mode="coding-agent", runtime=..., ...)`` and passes the
+    grouped ``create_session`` options (``tools``, ``state``, ``mcp``, ...),
+    which exist from 2.0.0. Older installs are rejected here at import time so
+    the user gets an actionable reinstall message instead of a deferred
+    ``TypeError``.
 
-    History (why the floor is a policy choice, not a symbol requirement): the
-    symbols the adapter actually calls —
-    ``CopilotClient(base_directory=..., mode="copilot-cli", ...)`` plus the
-    9 MinimalMode ``create_session`` kwargs (``enable_session_store``,
-    ``enable_skills``, ``enable_file_hooks``, ``enable_host_git_operations``,
-    ``enable_on_demand_instruction_discovery``, ``skip_embedding_retrieval``,
-    ``embedding_cache_storage``, ``enable_session_telemetry``,
-    ``mcp_oauth_token_storage``) — first existed at the ``1.0.0b10`` beta, so
-    the technical symbol-availability minimum sits *below* this floor. The floor
-    is deliberately set higher, at GA, to drop beta-SDK support entirely.
-
-    The exact pyproject pin (``==1.0.15``) is enforced separately by
-    ``tests/_sdk_version_gate.py``; this guard only enforces the GA floor.
+    The exact pyproject pin (``==2.0.6``) is enforced separately by
+    ``tests/_sdk_version_gate.py``; this guard only enforces the floor.
 
     Extracted for testability — module-level code that runs under
     SKIP_SDK_CHECK cannot be reached by unit tests; this function can be
@@ -73,20 +64,20 @@ def _check_sdk_version(version_str: str) -> None:
     """
     if _parse_sdk_version(version_str) < _SDK_FLOOR:
         raise ImportError(
-            f"github-copilot-sdk=={version_str} is below the minimum supported "
-            "version (>=1.0.0 required; pre-GA beta SDKs are no longer supported). "
-            "Pinned target: ==1.0.15 (pyproject.toml). "
-            "Reinstall with: pip install 'github-copilot-sdk==1.0.15' "
+            f"microsoft-copilot-sdk=={version_str} is below the minimum supported "
+            "version (>=2.0.0 required). "
+            "Pinned target: ==2.0.6 (pyproject.toml). "
+            "Reinstall with: pip install 'microsoft-copilot-sdk==2.0.6' "
             f"or: amplifier provider install --force {PROVIDER_ID}"
         )
 
 
-_SDK_FLOOR: _Version = _Version("1.0.0")
+_SDK_FLOOR: _Version = _Version("2.0.0")
 _SDK_UNPARSEABLE: _Version = _Version("0.0.0a0")
 
 
 def _parse_sdk_version(version_str: str) -> _Version:
-    """Parse a github-copilot-sdk PyPI release identifier (PEP 440).
+    """Parse a microsoft-copilot-sdk PyPI release identifier (PEP 440).
 
     Uses ``packaging.version.Version`` for full PEP 440 coverage (pre/post/
     local/dev releases all ordered correctly). Unparseable input maps to a
@@ -100,12 +91,12 @@ def _parse_sdk_version(version_str: str) -> _Version:
 
 if not _SKIP_SDK_CHECK:  # pragma: no cover
     try:
-        _sdk_version = _pkg_version("github-copilot-sdk")
+        _sdk_version = _pkg_version("microsoft-copilot-sdk")
     except _PkgNotFoundError as _e:
         # SDK required; tests only run with SDK installed
         raise ImportError(
-            "Required dependency 'github-copilot-sdk' is not installed. "
-            "Install with:  pip install 'github-copilot-sdk==1.0.15'"
+            "Required dependency 'microsoft-copilot-sdk' is not installed. "
+            "Install with:  pip install 'microsoft-copilot-sdk==2.0.6'"
         ) from _e
     # Contract: sdk-boundary:Membrane:MUST:5 — fail at import time on wrong version.
     _check_sdk_version(_sdk_version)
@@ -113,21 +104,25 @@ if not _SKIP_SDK_CHECK:  # pragma: no cover
 # E402: These imports are intentionally after SDK check - we verify SDK
 # installation before importing modules that depend on it (Two-Medium Architecture).
 import difflib  # noqa: E402
+import hashlib  # noqa: E402
 import logging  # noqa: E402
 from collections.abc import Awaitable, Callable  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
 from typing import Any, NoReturn  # noqa: E402
 
 from amplifier_core import ModuleCoordinator  # noqa: E402
 
 from .config_loader import load_sdk_protection_config  # noqa: E402
-from .provider import GitHubCopilotProvider  # noqa: E402
+from .error_translation import AbortError  # noqa: E402
+from .provider import GitHubCopilotProvider, config_github_token  # noqa: E402
 
 # Contract: sdk-boundary:Membrane:MUST:1 — import from sdk_adapter package, not submodules
 from .sdk_adapter import AUTH_ENV_VARS, CopilotClientWrapper  # noqa: E402
+from .session_cost import SessionCost  # noqa: E402
 
 # Contract: provider-protocol:public_api:MUST:1 — must match pyproject.toml [project].version
 # Verified by tests/test_behaviors.py::TestPackageVersionConsistency
-__version__ = "2.8.0"
+__version__ = "3.0.0"
 
 # Amplifier module metadata
 __amplifier_module_type__ = "provider"
@@ -142,36 +137,50 @@ CleanupFn = Callable[[], Awaitable[None]]
 # process-level singleton, N sub-agents spawned by Amplifier's task tool
 # each create their own CopilotClientWrapper → N × ~500MB memory.
 #
-# This singleton pattern ensures all providers share a single client.
+# Clients are shared per credential: instances mounted with the same credential
+# (or the ambient environment) share one client; a different credential gets its
+# own. Contract: provider-protocol:mount:MUST:7
 
-_shared_client: CopilotClientWrapper | None = None
-_shared_client_refcount: int = 0
+_shared_clients: dict[str | None, _SharedEntry] = {}
 # threading.Lock (not asyncio.Lock) — safe across event loops
 # asyncio.Lock is event-loop-scoped; awaiting it from a different loop raises
 # RuntimeError. threading.Lock works correctly in all asyncio / multi-loop scenarios.
 _state_lock = threading.Lock()
-_prewarm_task: asyncio.Task[None] | None = None  # Track prewarm task for cleanup
+# Upper bound for loading per-model limits at mount (subprocess start + catalog).
+_MOUNT_WARM_TIMEOUT_SECONDS = 10.0
 
 
-async def _acquire_shared_client() -> CopilotClientWrapper:
-    """Acquire a reference to the shared client, creating if needed.
+@dataclass
+class _SharedEntry:
+    client: CopilotClientWrapper
+    refcount: int
 
-    Implements process-level singleton with refcounting.
+
+def _client_key(token: str | None) -> str | None:
+    """Registry key for a credential: its digest, never the raw secret."""
+    return hashlib.sha256(token.encode()).hexdigest() if token else None
+
+
+async def _acquire_shared_client(token: str | None = None) -> CopilotClientWrapper:
+    """Acquire a reference to the shared client for a credential, creating if needed.
+
+    ``token`` is the instance's own configured credential; None means ambient
+    (environment / cached login) auth.
 
     Uses threading.Lock (not asyncio.Lock) so multiple event loops can share
-    the same singleton without triggering cross-loop RuntimeError.
+    the registry without triggering cross-loop RuntimeError.
     CopilotClientWrapper() construction is synchronous, so all state mutations
     fit inside the threading.Lock section. Async cleanup of an old unhealthy
     client happens OUTSIDE the lock to avoid holding it during I/O.
 
     Returns:
-        The shared CopilotClientWrapper instance.
+        The shared CopilotClientWrapper instance for this credential.
 
     Raises:
         TimeoutError: If lock cannot be acquired within 30 seconds.
 
     """
-    global _shared_client, _shared_client_refcount
+    key = _client_key(token)
 
     # Contract: sdk-protection:Singleton:MUST:8 — timeout sourced from YAML
     lock_timeout = load_sdk_protection_config().singleton.lock_timeout_seconds
@@ -183,32 +192,23 @@ async def _acquire_shared_client() -> CopilotClientWrapper:
     old_client: CopilotClientWrapper | None = None
 
     try:
-        if _shared_client is not None:
-            if _shared_client.is_healthy():
-                _shared_client_refcount += 1
-                result_client = _shared_client
+        entry = _shared_clients.get(key)
+        if entry is not None:
+            if entry.client.is_healthy():
+                entry.refcount += 1
+                result_client = entry.client
             else:
                 # Unhealthy — stash for async close OUTSIDE lock
-                import logging
-
                 logging.getLogger(__name__).warning(
                     "[SINGLETON] Existing client unhealthy, replacing..."
                 )
-                old_client = _shared_client
-                _shared_client = None
-                _shared_client_refcount = 0
+                old_client = entry.client
+                del _shared_clients[key]
 
         if result_client is None:
             # Create new client — constructor is sync; safe inside threading.Lock
-            try:
-                new_client = CopilotClientWrapper()
-                _shared_client = new_client
-                _shared_client_refcount = 1
-                result_client = new_client
-            except Exception:
-                _shared_client = None
-                _shared_client_refcount = 0
-                raise
+            result_client = CopilotClientWrapper(token=token)
+            _shared_clients[key] = _SharedEntry(result_client, 1)
     finally:
         _state_lock.release()
 
@@ -217,29 +217,29 @@ async def _acquire_shared_client() -> CopilotClientWrapper:
         try:
             await old_client.close()
         except Exception as close_err:
-            import logging
-
             from .security_redaction import redact_sensitive_text
 
             logging.getLogger(__name__).warning(
                 "[SINGLETON] Error closing unhealthy client: %s",
                 redact_sensitive_text(close_err),
             )
+        except BaseException:
+            # Cancelled: the caller never receives the new client, so its
+            # reference would never be released.
+            await _release_shared_client(result_client)
+            raise
 
-    assert result_client is not None  # guaranteed by the logic above
     return result_client
 
 
-async def _cancel_prewarm_task() -> None:
-    """Cancel the in-flight prewarm task, if any, and await its termination.
+async def _cancel_prewarm_task(task: asyncio.Task[None] | None) -> None:
+    """Cancel one mount's prewarm task, if any, and await its termination.
 
     Idempotent; safe to call from both the success-path cleanup() closure and
-    the mount() failure handler. Contract: sdk-protection:Subprocess:MUST:5.
+    the mount() failure handler. Each mount owns its own task, so one mount's
+    cleanup never cancels another's. Contract: sdk-protection:Subprocess:MUST:5.
     """
-    global _prewarm_task
-    task = _prewarm_task
     if task is None or task.done():
-        _prewarm_task = None
         return
     task.cancel()
     try:
@@ -260,38 +260,35 @@ async def _cancel_prewarm_task() -> None:
             "[CLEANUP] cancel-site suppressed non-CancelledError from prewarm task",
             exc_info=True,
         )
-    _prewarm_task = None
 
 
-async def _release_shared_client() -> None:
-    """Release a reference to the shared client, closing when count reaches 0.
+async def _release_shared_client(client: CopilotClientWrapper | None = None) -> None:
+    """Release a reference to a shared client, closing when its count reaches 0.
 
-    Safe to call multiple times - refcount floors at 0.
+    Call once per acquire. A client no longer in the registry is ignored, but
+    a second call for a client that is still shared drops another holder's
+    reference, so callers guard against releasing twice (see ``cleanup``).
     """
-    global _shared_client, _shared_client_refcount
-
     client_to_close: CopilotClientWrapper | None = None
 
     with _state_lock:
-        if _shared_client_refcount > 0:
-            _shared_client_refcount -= 1
-
-            if _shared_client_refcount == 0 and _shared_client is not None:
-                import logging
-
+        for key, entry in list(_shared_clients.items()):
+            if entry.client is not client:
+                continue
+            entry.refcount -= 1
+            if entry.refcount <= 0:
                 logging.getLogger(__name__).info(
                     "[SINGLETON] Last reference released, closing shared client..."
                 )
-                client_to_close = _shared_client
-                _shared_client = None
+                client_to_close = entry.client
+                del _shared_clients[key]
+            break
 
     # Close outside lock (async operation)
     if client_to_close is not None:
         try:
             await client_to_close.close()
         except Exception as close_err:
-            import logging
-
             from .security_redaction import redact_sensitive_text
 
             logging.getLogger(__name__).warning(
@@ -302,7 +299,7 @@ async def _release_shared_client() -> None:
 
 # Contract: config-key hygiene — the exact set of config keys this provider
 # reads or otherwise recognizes as legitimate. Keep in sync with every
-# `self.config.get(...)` (GitHubCopilotProvider.__init__, provider.py) and
+# `self.config.get(...)` (GitHubCopilotProvider, provider.py) and
 # `config.get(...)` (_build_retry_config, provider.py) call site.
 # Warn-only sweep at mount time (see _warn_unknown_config_keys below) --
 # NEVER raises, so a typo'd or stale key does not block mount().
@@ -315,6 +312,8 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "enable_long_context",
         "reasoning_effort",
         "use_streaming",
+        "timeout",
+        "model_filters",
         # Read directly by _build_retry_config (provider.py).
         "max_retries",
         "min_retry_delay",
@@ -387,60 +386,19 @@ def _warn_unknown_config_keys(config: dict[str, Any]) -> None:
     )
 
 
-def _apply_config_github_token(config: dict[str, Any]) -> None:
-    """Promote an explicit config-provided github_token into the environment.
-
-    Cross-repo config-key hygiene audit (work item b2a) traced the
-    `github_token` ConfigField (provider.py, id="github_token") end to end:
-    it is NEVER read from `config` by any code path in this module --
-    not here, not in GitHubCopilotProvider.__init__ (provider.py), not in
-    CopilotClientWrapper/_resolve_token (sdk_adapter/client.py:395-211),
-    which resolves the SDK auth token exclusively from AUTH_ENV_VARS
-    (COPILOT_AGENT_TOKEN, COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN) via
-    os.environ. The apparent "it must flow somehow" signal at
-    sdk_adapter/client.py:438 (`client_kwargs["github_token"] = token`) is a
-    dead end for the config key specifically: `token` there originates
-    solely from _resolve_token()'s environment scan, with zero reference to
-    the `config` dict passed to mount(). CopilotClientWrapper is also a
-    process-level singleton constructed with no arguments (see
-    _acquire_shared_client), so config never reaches it at all today.
-
-    A config answered through the interactive setup wizard happens to work
-    anyway: the wizard's generic secret-field handling
-    (amplifier-app-cli's provider_config_utils.py) writes any `field_type
-    == "secret"` answer directly into `os.environ[env_var]` (plus the OS
-    keyring) at prompt time, and this field declares `env_var="GITHUB_TOKEN"`
-    -- one of the four vars _resolve_token() already checks. That is a
-    side effect of the *generic* secret-handling convention, not anything
-    specific to this provider reading its own config -- so a hand-written
-    settings.yaml config that sets `github_token` directly (bypassing the
-    wizard) was previously silently ignored: the exact
-    "advertised config that does nothing" defect class.
-
-    This function closes that gap by mirroring the wizard's own mechanism
-    generically at mount() time: only promotes the field's own declared
-    env var (GITHUB_TOKEN, the lowest-priority slot in AUTH_ENV_VARS), and
-    only when no auth env var is already present -- so an ambient
-    higher-priority credential (e.g. COPILOT_AGENT_TOKEN in agent mode) is
-    never silently overridden by a stale or unrelated config value.
-    """
-    token = config.get("github_token")
-    if not token:
-        return
-    if any(_os.environ.get(var) for var in AUTH_ENV_VARS):
-        return
-    _os.environ["GITHUB_TOKEN"] = str(token)
-
-
-def _log_auth_source(logger: logging.Logger) -> None:
+def _log_auth_source(logger: logging.Logger, *, from_config: bool = False) -> None:
     """Emit a single INFO line identifying the active auth source at mount time.
 
-    Resolution priority mirrors the SDK's token resolver. If no env var is
-    present, the SDK defers to the logged-in user's cached OAuth (VS Code /
-    gh CLI login), so this path is still valid — we just surface it.
+    A credential configured on the instance wins; otherwise resolution mirrors
+    the SDK's token resolver. If no env var is present, the SDK defers to the
+    logged-in user's cached OAuth (VS Code / gh CLI login), so this path is
+    still valid — we just surface it.
 
-    Never logs token values. Only names (env var) or a fixed fallback label.
+    Never logs token values. Only names (config key, env var) or a fixed fallback label.
     """
+    if from_config:
+        logger.info("[MOUNT] Auth source: github_token (provider config)")
+        return
     for var in AUTH_ENV_VARS:
         if _os.environ.get(var):
             logger.info("[MOUNT] Auth source: %s (env var)", var)
@@ -493,15 +451,10 @@ async def mount(
     except Exception:  # pragma: no cover  # diagnostic only — never propagate out of mount()
         pass
 
-    # Promote an explicit config-provided github_token into the environment
-    # BEFORE auth-source resolution/logging below, so a hand-written config
-    # value is honored the same way a wizard-collected one already is (see
-    # _apply_config_github_token's docstring for the full trace).
-    # Guarded: never let a malformed config value block mount().
-    try:
-        _apply_config_github_token(config)
-    except Exception:  # pragma: no cover  # best-effort — never propagate out of mount()
-        pass
+    # The instance's own credential stays on the instance (and its shared client);
+    # the process environment is never modified.
+    # Contract: sdk-boundary:Auth:MUST:4
+    token = config_github_token(config)
 
     # Eager auth-source resolution: emit one INFO line naming the active auth
     # source at mount time. Absence of all env vars is still a valid path
@@ -510,13 +463,13 @@ async def mount(
     # so we surface the active source rather than bailing.
     # Guarded: a logging failure on any platform must never block mount.
     try:
-        _log_auth_source(logger)
+        _log_auth_source(logger, from_config=token is not None)
     except Exception:  # pragma: no cover  # diagnostic only — never propagate out of mount()
         pass
 
     shared_client: CopilotClientWrapper | None = None
     try:
-        shared_client = await _acquire_shared_client()
+        shared_client = await _acquire_shared_client(token)
         logger.info("[MOUNT] Acquired shared client (singleton)")
     except TimeoutError as e:
         from .security_redaction import redact_sensitive_text
@@ -531,7 +484,7 @@ async def mount(
 
     # Pre-warming: spawn SDK subprocess early if enabled
     # Contract: sdk-protection:Subprocess:MUST:5 — Track prewarm task for cleanup
-    global _prewarm_task
+    prewarm_task: asyncio.Task[None] | None = None
     try:
         sdk_config = load_sdk_protection_config()
         if sdk_config.sdk.prewarm_subprocess:
@@ -551,7 +504,7 @@ async def mount(
                         redact_sensitive_text(prewarm_err),
                     )
 
-            _prewarm_task = asyncio.create_task(_prewarm())
+            prewarm_task = asyncio.create_task(_prewarm())
     except Exception as config_err:  # pragma: no cover
         from .security_redaction import redact_sensitive_text
 
@@ -561,36 +514,60 @@ async def mount(
             redact_sensitive_text(config_err),
         )
 
+    # The reference and the prewarm task belong to the returned cleanup(); until
+    # it is returned, every exit (including cancellation) gives them back.
+    handed_over = False
     try:
         logger.info("[MOUNT] Creating GitHubCopilotProvider...")
-        provider = GitHubCopilotProvider(config, coordinator, client=shared_client)
+        # One running total per mount: the kernel may mount twice per session and
+        # appends contributors, but only the provider that serves calls reports data.
+        # Contract: observability:Cost:MUST:2
+        session_cost = SessionCost()
+        provider = GitHubCopilotProvider(
+            config, coordinator, client=shared_client, add_cost=session_cost.add
+        )
         logger.info(f"[MOUNT] Provider created: {provider.name}")
+
+        # The kernel sizes the first turn from get_info() before complete() runs,
+        # so per-model limits load now. Bounded; any failure keeps the static
+        # fallback and never fails the mount.
+        # Contract: provider-protocol:mount:MUST:8
+        try:
+            await provider.warm_model_metadata(_MOUNT_WARM_TIMEOUT_SECONDS, at_mount=True)
+        except AbortError:
+            raise
+        except Exception as warm_err:  # pragma: no cover  # warm_model_metadata is non-fatal
+            logger.debug("[MOUNT] Model metadata not loaded: %s", type(warm_err).__name__)
 
         logger.info("[MOUNT] Mounting to coordinator...")
         await coordinator.mount("providers", provider, name=PROVIDER_ID)
+        coordinator.register_contributor(
+            "session.cost", f"provider-{PROVIDER_ID}", session_cost.contribution
+        )
         logger.info("[MOUNT] Provider mounted successfully")
 
+        released = False
+
         async def cleanup() -> None:
-            # Contract: sdk-protection:Subprocess:MUST:5 — Cancel prewarm task
-            await _cancel_prewarm_task()
+            nonlocal released
+            try:
+                # Contract: sdk-protection:Subprocess:MUST:5 — Cancel prewarm task
+                await _cancel_prewarm_task(prewarm_task)
 
-            # Contract: streaming-contract:ProgressiveStreaming:SHOULD:3 — cancel tasks
-            await provider.cancel_emit_tasks()
+                # Contract: streaming-contract:ProgressiveStreaming:SHOULD:3 — cancel tasks
+                await provider.cancel_emit_tasks()
+            finally:
+                # Release our reference to the shared client, once, even when a
+                # step above fails: a repeated cleanup must not consume another
+                # mount's reference. provider.close() is NOT called here because
+                # the shared client lifecycle is managed by the singleton.
+                if not released:
+                    released = True
+                    await _release_shared_client(shared_client)
 
-            # Release our reference to the shared client.
-            # provider.close() is NOT called here because the shared
-            # client lifecycle is managed by the singleton, not the provider.
-            await _release_shared_client()
-
+        handed_over = True
         return cleanup
     except Exception as e:
-        # Cancel prewarm before releasing the client it depends on.
-        # Contract: sdk-protection:Subprocess:MUST:5 — leaked task would
-        # otherwise survive against a closing client.
-        await _cancel_prewarm_task()
-        # Release our reference if mount fails
-        await _release_shared_client()
-
         # Contract: provider-protocol:mount:MUST:2 — raise on failure so the
         # framework can distinguish "provider broke" (exception) from "provider
         # chose not to load" (return None).  Do NOT silently return None here.
@@ -614,6 +591,14 @@ async def mount(
                 redact_sensitive_text(formatted_tb),
             )
         raise
+    finally:
+        if not handed_over:
+            # Cancel prewarm before releasing the client it depends on.
+            # Contract: sdk-protection:Subprocess:MUST:5
+            try:
+                await _cancel_prewarm_task(prewarm_task)
+            finally:
+                await _release_shared_client(shared_client)
 
 
 # Contract: provider-protocol:public_api:MUST:1

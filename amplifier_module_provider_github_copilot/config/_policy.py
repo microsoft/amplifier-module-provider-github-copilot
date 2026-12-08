@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
+from decimal import Decimal
 
 
 @dataclass(frozen=True)
@@ -107,10 +108,52 @@ def load_streaming_config() -> StreamingConfig:
     return StreamingConfig()
 
 
+@dataclass(frozen=True)
+class BillingPolicy:
+    """Conversion from Copilot metered AI units to USD.
+
+    Contract: streaming-contract:usage:MUST:6, sdk-boundary:ModelDiscovery:MUST:7
+
+    GitHub meters Copilot usage in nano AI units (nano-AIU) and bills one AI
+    credit per 10^9 nano-AIU at a list price of $0.01 USD per credit
+    (https://docs.github.com/en/billing/concepts/product-billing/github-copilot-billing).
+    The result is the list-price value of the usage; plan allowances can
+    lower the amount actually billed.
+    """
+
+    nano_aiu_per_credit: Decimal = Decimal(10) ** 9
+    usd_per_credit: Decimal = Decimal("0.01")
+    tokens_per_million: int = 1_000_000
+
+    def credits(self, nano_aiu: Decimal) -> Decimal:
+        """Return AI credits for a nano-AIU amount."""
+        return nano_aiu / self.nano_aiu_per_credit
+
+    def usd(self, nano_aiu: Decimal) -> Decimal:
+        """Return the list-price USD value for a nano-AIU amount."""
+        return self.credits(nano_aiu) * self.usd_per_credit
+
+    def usd_per_million_tokens(self, credits_per_batch: Decimal, batch_size: int) -> Decimal:
+        """Return USD per million tokens for a catalog price in credits per batch."""
+        return credits_per_batch * self.usd_per_credit * self.tokens_per_million / batch_size
+
+
+@functools.lru_cache(maxsize=1)
+def load_billing_config() -> BillingPolicy:
+    """Load billing policy (hardcoded defaults).
+
+    Returns frozen BillingPolicy. Cached for performance parity
+    with the other loaders. Tests call .cache_clear().
+    """
+    return BillingPolicy()
+
+
 __all__ = [
+    "BillingPolicy",
     "CacheConfig",
     "RetryPolicy",
     "StreamingConfig",
+    "load_billing_config",
     "load_cache_config",
     "load_retry_config",
     "load_streaming_config",

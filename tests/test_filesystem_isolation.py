@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -197,22 +198,13 @@ async def test_constructor_injection_overrides_env_resolution(
     ctor_calls: list[dict[str, object]] = []
 
     class _FakeClient:
-        def __init__(
-            self,
-            *,
-            base_directory: str,
-            github_token: str | None = None,
-            log_level: str = "info",
-            env: dict[str, str],
-            mode: str = "copilot-cli",
-        ) -> None:
+        def __init__(self, **kwargs: object) -> None:
+            runtime: Any = kwargs["runtime"]
             ctor_calls.append(
                 {
-                    "base_directory": base_directory,
-                    "github_token": github_token,
-                    "log_level": log_level,
-                    "env": env,
-                    "mode": mode,
+                    "base_directory": runtime.base_directory,
+                    "env": runtime.env,
+                    "mode": kwargs["mode"],
                 }
             )
 

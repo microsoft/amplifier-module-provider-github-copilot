@@ -167,7 +167,7 @@ class TestConvertChatRequestMaxOutputTokens:
 
 class TestSessionForwardsMaxTokens:
     """client.session() must forward max_tokens to SDK create_session as
-    model_capabilities=ModelCapabilitiesOverride(limits=ModelLimitsOverride(...)).
+    inference={"capabilities": ModelCapabilitiesOverride(limits=...)}.
 
     Contract: provider-protocol:complete:MUST:10
     """
@@ -193,7 +193,7 @@ class TestSessionForwardsMaxTokens:
         class FakeCapabilitiesOverride:
             limits: FakeLimitsOverride | None = None
 
-        monkeypatch.setattr(_imports, "ModelLimitsOverride", FakeLimitsOverride)
+        monkeypatch.setattr(_imports, "ModelCapabilitiesOverrideLimits", FakeLimitsOverride)
         monkeypatch.setattr(_imports, "ModelCapabilitiesOverride", FakeCapabilitiesOverride)
         return FakeCapabilitiesOverride, FakeLimitsOverride
 
@@ -226,7 +226,7 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        caps = kwargs.get("model_capabilities")
+        caps = kwargs.get("inference", {}).get("capabilities")
         assert isinstance(caps, FakeCapabilitiesOverride), (
             f"Expected ModelCapabilitiesOverride, got {type(caps).__name__}: {caps!r}"
         )
@@ -237,20 +237,22 @@ class TestSessionForwardsMaxTokens:
     async def test_session_forwards_max_tokens_with_real_sdk_capability_types(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Pin the max_tokens forward path against the REAL SDK 1.0.15 shapes.
+        """Pin the max_tokens forward path against the REAL SDK shapes.
 
         The sibling test above uses stand-in dataclasses, which would silently
         keep passing if the SDK renamed/removed ``max_output_tokens`` or changed
         ``ModelCapabilitiesOverride(limits=...)``. This test binds the ACTUAL
-        ``copilot.ModelCapabilitiesOverride`` / ``copilot.ModelLimitsOverride``
+        ``copilot.ModelCapabilitiesOverride`` / ``copilot.rpc.ModelCapabilitiesOverrideLimits``
         through the ``_imports`` membrane (conftest sets SKIP_SDK_CHECK=1, which
         nulls them) and asserts ``client.session(max_tokens=...)`` constructs the
         real override object. A future SDK signature change makes
-        ``ModelLimitsOverride(max_output_tokens=...)`` raise ``TypeError`` here,
+        ``ModelCapabilitiesOverrideLimits(max_output_tokens=...)`` raise ``TypeError`` here,
         failing the upgrade loudly in CI rather than only in a manual live run.
 
         Contract: provider-protocol:complete:MUST:10
         """
+        from copilot.rpc import ModelCapabilitiesOverrideLimits
+
         from tests._sdk_version_gate import require_sdk
 
         copilot = require_sdk()
@@ -260,7 +262,9 @@ class TestSessionForwardsMaxTokens:
             CopilotClientWrapper,
         )
 
-        monkeypatch.setattr(_imports, "ModelLimitsOverride", copilot.ModelLimitsOverride)
+        monkeypatch.setattr(
+            _imports, "ModelCapabilitiesOverrideLimits", ModelCapabilitiesOverrideLimits
+        )
         monkeypatch.setattr(
             _imports, "ModelCapabilitiesOverride", copilot.ModelCapabilitiesOverride
         )
@@ -283,12 +287,12 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        caps = kwargs.get("model_capabilities")
+        caps = kwargs.get("inference", {}).get("capabilities")
         assert isinstance(caps, copilot.ModelCapabilitiesOverride), (
             f"Expected real copilot.ModelCapabilitiesOverride, got "
             f"{type(caps).__name__}: {caps!r}"
         )
-        assert isinstance(caps.limits, copilot.ModelLimitsOverride)
+        assert isinstance(caps.limits, ModelCapabilitiesOverrideLimits)
         assert caps.limits.max_output_tokens == 512
 
     @pytest.mark.asyncio
@@ -317,34 +321,22 @@ class TestSessionForwardsMaxTokens:
 
         sdk_client.create_session.assert_called_once()
         kwargs = sdk_client.create_session.call_args.kwargs
-        assert "model_capabilities" not in kwargs, (
-            f"Expected no model_capabilities kwarg when max_tokens=None, "
-            f"got: {kwargs.get('model_capabilities')!r}"
+        assert "capabilities" not in kwargs.get("inference", {}), (
+            f"Expected no capabilities override when max_tokens=None, "
+            f"got: {kwargs.get('inference')!r}"
         )
 
 
 # ---------------------------------------------------------------------------
-# P1-A: Correction path clamps max_tokens to 512
-# provider-protocol:complete:MUST:10 — correction must not consume double the
-# caller's budget.
+# Correction path forwards the caller's output cap unchanged.
+# provider-protocol:complete:MUST:10. The runtime rejects a cap below its own
+# floor for some models (live: claude-haiku-4.5 needs >= 8192), so a smaller
+# fixed cap would fail the whole call.
 # ---------------------------------------------------------------------------
 
 
-class TestCorrectionPathClampsMaxTokens:
-    """complete() → fake-tool detected → correction session(max_tokens=512).
-
-    The correction call targets a bounded token budget (≤ 512) to prevent a
-    single complete() call from using 2× the caller's cap.  The clamp is
-    `min(512, caller_cap)` — so if the caller's cap is already below 512,
-    we respect that lower ceiling.
-
-    Mutation check for the first test: replace `else 512` with `else None`
-    in provider.py → second session call gets None instead of 512 → red.
-    Mutation check for the second test: replace `min(512, ...)` with `512`
-    → second session call gets 512 instead of 256 → red.
-
-    Contract: provider-protocol:complete:MUST:10
-    """
+class TestCorrectionPathKeepsCallerCap:
+    """complete() -> fake-tool detected -> correction session(same max_tokens)."""
 
     # ------------------------------------------------------------------ #
     # Shared building block                                                #
@@ -423,116 +415,19 @@ class TestCorrectionPathClampsMaxTokens:
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
-    async def test_correction_session_capped_at_512_when_caller_has_no_cap(self) -> None:
-        """Correction session max_tokens must be 512 when caller specified no cap.
-
-        Chain under test:
-          complete(max_output_tokens=None)
-            → main session(max_tokens=None): returns fake-tool text
-            → should_retry_for_fake_tool_calls fires
-            → correction session(max_tokens=512)   ← assert this
-
-        Contract: provider-protocol:complete:MUST:10
-        """
+    @pytest.mark.parametrize("cap", [None, 256, 8192])
+    async def test_correction_uses_caller_cap(self, cap: int | None) -> None:
         from amplifier_core import ChatResponse
 
         from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
 
-        # "[Tool Call: bash...]" matches the r"\[Tool Call:\s*\w+" detection pattern.
+        # "[Tool Call: bash...]" matches the fake-tool detection pattern.
         wrapper, session_calls = self._make_capturing_wrapper(
             fake_text="[Tool Call: bash(command='ls -la')]",
             clean_text="Here is the directory listing.",
         )
         provider = GitHubCopilotProvider(client=wrapper)  # type: ignore[arg-type]
-        result = await provider.complete(self._make_request(max_output_tokens=None))
+        result = await provider.complete(self._make_request(max_output_tokens=cap))
 
-        assert len(session_calls) == 2, (
-            f"Expected main + correction = 2 session calls, got {len(session_calls)}: "
-            f"{session_calls}"
-        )
-        assert session_calls[0]["max_tokens"] is None, (
-            f"Main session: max_tokens should be None (no caller cap), "
-            f"got {session_calls[0]['max_tokens']!r}"
-        )
-        assert session_calls[1]["max_tokens"] == 512, (
-            f"Correction session: max_tokens must be 512 (P1-A clamp), "
-            f"got {session_calls[1]['max_tokens']!r}"
-        )
-        assert isinstance(result, ChatResponse)
-
-    @pytest.mark.asyncio
-    async def test_correction_respects_caller_ceiling_below_512(self) -> None:
-        """Correction session must respect a caller cap that is already below 512.
-
-        When caller sets max_output_tokens=256, the main session gets max_tokens=256
-        and the correction gets min(512, 256)=256 — not 512 — so we never exceed
-        the caller's declared budget.
-
-        Contract: provider-protocol:complete:MUST:10
-        """
-        from amplifier_core import ChatResponse
-
-        from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
-
-        wrapper, session_calls = self._make_capturing_wrapper(
-            fake_text="[Tool Call: bash(command='ls')]",
-            clean_text="Done.",
-        )
-        provider = GitHubCopilotProvider(client=wrapper)  # type: ignore[arg-type]
-        result = await provider.complete(self._make_request(max_output_tokens=256))
-
-        assert len(session_calls) == 2, (
-            f"Expected 2 session calls, got {len(session_calls)}: {session_calls}"
-        )
-        assert session_calls[0]["max_tokens"] == 256, (
-            f"Main session: max_tokens should match caller cap 256, "
-            f"got {session_calls[0]['max_tokens']!r}"
-        )
-        assert session_calls[1]["max_tokens"] == 256, (
-            f"Correction session: must respect caller ceiling (256 < 512), "
-            f"got {session_calls[1]['max_tokens']!r}"
-        )
-        assert isinstance(result, ChatResponse)
-
-    @pytest.mark.asyncio
-    async def test_correction_respects_tight_caller_ceiling_below_200(self) -> None:
-        """Correction session must respect a tight caller cap (e.g. 100 tokens).
-
-        Boundary case for the min(512, caller_cap) clamp. When a caller sets a
-        very small budget (max_output_tokens=100), the correction session must
-        propagate that exact cap — never silently widen it to 512 — so a single
-        complete() call cannot exceed the caller's declared ceiling.
-
-        Observability of a tight-cap correction is provided by:
-          - finish_reason="length" propagated to the response
-          - streaming-contract:FinishReason:MUST:6 WARN log
-
-        The provider does not currently skip correction below a minimum window;
-        that is a separate (deferred) policy decision that would require a
-        contract amendment and a Two-Medium config knob.
-
-        Contract: provider-protocol:complete:MUST:10
-        """
-        from amplifier_core import ChatResponse
-
-        from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
-
-        wrapper, session_calls = self._make_capturing_wrapper(
-            fake_text="[Tool Call: bash(command='ls')]",
-            clean_text="ok",
-        )
-        provider = GitHubCopilotProvider(client=wrapper)  # type: ignore[arg-type]
-        result = await provider.complete(self._make_request(max_output_tokens=100))
-
-        assert len(session_calls) == 2, (
-            f"Expected 2 session calls, got {len(session_calls)}: {session_calls}"
-        )
-        assert session_calls[0]["max_tokens"] == 100, (
-            f"Main session: max_tokens should match caller cap 100, "
-            f"got {session_calls[0]['max_tokens']!r}"
-        )
-        assert session_calls[1]["max_tokens"] == 100, (
-            f"Correction session: must respect tight caller ceiling (100 < 512), "
-            f"got {session_calls[1]['max_tokens']!r}"
-        )
+        assert [c["max_tokens"] for c in session_calls] == [cap, cap]
         assert isinstance(result, ChatResponse)

@@ -20,15 +20,17 @@ from typing import TYPE_CHECKING
 
 from .config._paths import load_provider_paths
 from .config._policy import load_cache_config
+from .sdk_adapter import ModelPricing
 
 if TYPE_CHECKING:
     from .models import CopilotModelInfo
 
 logger = logging.getLogger(__name__)
 
-# Old caches contain limits derived from prompt/context subtraction, which can
-# be wrong even when Copilot advertises an explicit output limit.
-_SUPPORTED_CACHE_VERSION = "1.1"
+# 1.1 caches hold limits derived from prompt/context subtraction, which can be
+# wrong even when Copilot advertises an explicit output limit. 1.2 adds the
+# catalog prices; older entries refresh at once instead of showing no price.
+_SUPPORTED_CACHE_VERSION = "1.2"
 
 
 def _default_jitter() -> float:
@@ -125,6 +127,7 @@ def write_cache(
                 "default_reasoning_effort": m.default_reasoning_effort,
                 "context_window_default": m.context_window_default,
                 "context_window_long": m.context_window_long,
+                "pricing": None if m.pricing is None else m.pricing.to_dict(),
             }
             for m in models
         ],
@@ -243,9 +246,12 @@ def read_cache(
                     # uses static policy instead of the display ceiling.
                     context_window_default=m.get("context_window_default", 0),
                     context_window_long=m.get("context_window_long", 0),
+                    pricing=(
+                        None if m.get("pricing") is None else ModelPricing.from_dict(m["pricing"])
+                    ),
                 )
             )
-        except (KeyError, TypeError) as e:
+        except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as e:
             from .security_redaction import redact_sensitive_text
 
             logger.warning(

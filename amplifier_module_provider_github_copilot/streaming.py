@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
@@ -24,6 +25,7 @@ from amplifier_core import (
 # Use _compat.py for consistent ConfigurationError import (W-03 code review)
 from ._compat import ConfigurationError
 from ._identity import PROVIDER_ID
+from .config._policy import load_billing_config
 
 # Contract: sdk-boundary:Membrane:MUST:1 — import from sdk_adapter package, not submodules
 from .sdk_adapter import extract_event_fields
@@ -152,6 +154,39 @@ class AccumulatedResponse:
     is_complete: bool = False
 
 
+_CUT_SHORT_REASONS = ("length", "content_filter")
+
+
+def merge_usage_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge the ``assistant.usage`` payloads of one send into one usage record.
+
+    One send can bill several runtime API calls (the runtime retries a response
+    cut off by the output limit on its own). ``input_tokens`` and the other
+    context fields come from the last payload, which describes the final
+    context. ``output_tokens`` and ``reasoning_tokens`` are the sum over every
+    payload (tokens generated and billed across all calls; ``reasoning_tokens``
+    stays ``None`` when no payload reports it). The metered cost is also the sum,
+    and unknown (``None``) when any payload's amount is unknown.
+    ``events`` must not be empty.
+
+    Contract: streaming-contract:usage:MUST:7
+    """
+    merged = dict(events[-1])
+    merged["output_tokens"] = sum(e.get("output_tokens") or 0 for e in events)
+    merged["total_tokens"] = merged.get("input_tokens", 0) + merged["output_tokens"]
+    reasoning = [e["reasoning_tokens"] for e in events if e.get("reasoning_tokens") is not None]
+    merged["reasoning_tokens"] = sum(reasoning) if reasoning else None
+    total: Decimal | None = Decimal(0)
+    for event in events:
+        nano = event.get("total_nano_aiu")
+        if nano is None:
+            total = None
+            break
+        total = total + nano if total is not None else None
+    merged["total_nano_aiu"] = total
+    return merged
+
+
 @dataclass
 class StreamingAccumulator:
     """Accumulates streaming domain events into final response."""
@@ -178,6 +213,17 @@ class StreamingAccumulator:
     # Each entry: {"type": "text"|"thinking"|"tool_call", ...data}
     # Contract: streaming-contract:StreamingResponse:MUST:2 (P1-3 fix)
     _ordered_blocks: list[dict[str, Any]] = field(default_factory=lambda: [])
+
+    @property
+    def output_started(self) -> bool:
+        """True once the runtime has produced any content, thinking or tool call."""
+        return bool(self._ordered_blocks)
+
+    @property
+    def metered_cost_usd(self) -> Decimal | None:
+        """USD cost of the recorded usage; None when absent or not fully metered."""
+        nano_aiu: Decimal | None = (self.usage or {}).get("total_nano_aiu")
+        return load_billing_config().usd(nano_aiu) if nano_aiu is not None else None
 
     @property
     def text_content(self) -> str:
@@ -368,18 +414,31 @@ class StreamingAccumulator:
         # The SDK populates cache_read_tokens on cache hits. cache_write_tokens
         # is defined in the SDK schema (session_events.Data.cache_write_tokens)
         # but is not currently populated by the SDK even when a cache write occurs.
-        # reasoning_tokens is intentionally omitted (defaults to None): the SDK
-        # does not expose a separate reasoning token count; thinking tokens are
-        # included in output_tokens.
-        # Contract: streaming-contract:usage:MUST:2
+        # reasoning_tokens is forwarded when the runtime reports it; it is a
+        # breakdown of output_tokens, which already includes thinking tokens.
+        # Contract: streaming-contract:usage:MUST:2, streaming-contract:usage:MUST:4
+        # Cost is the runtime-metered amount converted at list price; absent
+        # (None) whenever the runtime did not report a complete amount.
+        # Contract: streaming-contract:usage:MUST:6
         usage: Any | None = None
         if self.usage:
+            nano_aiu: Decimal | None = self.usage.get("total_nano_aiu")
+            billing = load_billing_config()
+            billing_extras: dict[str, Any] = {}
+            if nano_aiu is not None:
+                billing_extras["ai_credits"] = str(billing.credits(nano_aiu))
+            multiplier = self.usage.get("premium_request_multiplier")
+            if multiplier is not None:
+                billing_extras["premium_request_multiplier"] = multiplier
             usage = Usage(
                 input_tokens=self.usage.get("input_tokens", 0),
                 output_tokens=self.usage.get("output_tokens", 0),
                 total_tokens=self.usage.get("total_tokens", 0),
                 cache_read_tokens=self.usage.get("cache_read_tokens"),
                 cache_write_tokens=self.usage.get("cache_write_tokens"),
+                reasoning_tokens=self.usage.get("reasoning_tokens"),
+                cost_usd=billing.usd(nano_aiu) if nano_aiu is not None else None,
+                **billing_extras,
             )
 
         # Normalize finish_reason for orchestrator
@@ -390,12 +449,18 @@ class StreamingAccumulator:
         # CRITICAL: tool_calls ALWAYS override SDK finish_reason
         # The SDK may send "stop" even when there are tool calls (deny flow),
         # but we MUST tell the orchestrator to execute them.
+        runtime_reason = (self.usage or {}).get("finish_reason")
         if tool_calls:
             # Tool calls present: orchestrator must execute them
             # Overrides any SDK-provided finish_reason
             # Valid values per amplifier-core proto:
             #   "stop", "tool_calls", "length", "content_filter"
             normalized_finish_reason = "tool_calls"
+        elif runtime_reason in _CUT_SHORT_REASONS:
+            # The last runtime call ended on its own limit or filter. turn_end
+            # carries no reason (mapped to "stop"), so the usage report is the truth.
+            # Contract: streaming-contract:FinishReason:MUST:7
+            normalized_finish_reason = runtime_reason
         elif not self.finish_reason:
             # No tool calls and no SDK finish_reason: normal completion
             # Use "stop" per amplifier-core proto (not "end_turn" which is an SDK input key)
@@ -419,6 +484,7 @@ class StreamingAccumulator:
 
         # Contract: content_blocks is None when empty (not empty list)
         # streaming-contract:StreamingResponse:MUST:4
+        resolved_model = self.usage.get("resolved_model") if self.usage else None
         return StreamingChatResponse(
             content=content,
             tool_calls=tool_calls,
@@ -426,6 +492,8 @@ class StreamingAccumulator:
             finish_reason=normalized_finish_reason,
             content_blocks=content_blocks if content_blocks else None,
             text=self.text_content or None,
+            # Contract: streaming-contract:usage:MUST:5
+            metadata={"github_copilot_resolved_model": resolved_model} if resolved_model else None,
         )
 
 
@@ -557,13 +625,13 @@ def _load_event_config_cached(config_path_str: str) -> EventConfig:
     """Internal cached loader - takes string path for hashability."""
     path = Path(config_path_str)
     if not path.exists():
-        return EventConfig()  # Graceful fallback on missing file
+        raise ConfigurationError(f"Event config not found: {path}", provider=PROVIDER_ID)
 
     with open(config_path_str, encoding="utf-8") as f:
         raw = yaml.safe_load(f)
 
     if not raw:
-        return EventConfig()
+        raise ConfigurationError("Event config is empty", provider=PROVIDER_ID)
 
     classifications = raw.get("event_classifications", {})
 
@@ -655,7 +723,8 @@ def _load_event_config_cached(config_path_str: str) -> EventConfig:
 def load_event_config(config_path: str | Path | None = None) -> EventConfig:
     """Load event classification config from YAML. Defaults to config/events.yaml.
 
-    Gracefully handles missing files by returning default config.
+    A missing or empty file raises ConfigurationError: an empty config would
+    classify every event as unknown (no idle, no text).
     Config lives inside the wheel at amplifier_module_provider_github_copilot/config/
     """
     if config_path is None:

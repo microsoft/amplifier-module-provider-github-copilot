@@ -8,9 +8,9 @@ Locks in that every SDK ``SessionEventType`` enum member is explicitly
 classified (BRIDGE/CONSUME/DROP) and never falls through to the
 "Unknown SDK event type" warning in ``streaming.py``.
 
-Note on SDK availability: ``github-copilot-sdk`` is a hard runtime
+Note on SDK availability: ``microsoft-copilot-sdk`` is a hard runtime
 dependency of this provider (``pyproject.toml`` install_requires). Tests
-in this file import ``copilot.generated.session_events.SessionEventType``
+in this file import ``copilot.session_events.SessionEventType``
 unconditionally; if the import fails, that is a developer-environment
 defect (see README "Prerequisites") and the test SHOULD fail loudly
 rather than silently skip.
@@ -57,16 +57,12 @@ class TestEventClassificationCoversLiveSDKEnum:
     def _live_sdk_event_type_values() -> list[str]:
         """Return the live SDK ``SessionEventType`` string members.
 
-        SDK 0.3.0 ships ``SessionEventType`` at
-        ``copilot.generated.session_events`` (NOT ``copilot.session``); see
-        the SDK source at ``copilot/generated/session_events.py:106``. The
-        canonical generated path is the single source of truth; an
+        The SDK ships ``SessionEventType`` at ``copilot.session_events``. The
+        public module path is the single source of truth; an
         ``ImportError`` here means the SDK is not installed and the
         developer needs to fix their environment per README "Prerequisites".
         """
-        from copilot.generated.session_events import (  # type: ignore[import-not-found]
-            SessionEventType,
-        )
+        from copilot.session_events import SessionEventType
 
         values: list[str] = []
         for member in SessionEventType:
@@ -83,7 +79,7 @@ class TestEventClassificationCoversLiveSDKEnum:
         # has fewer than ten, the canonical import path likely moved or the
         # SDK is partially installed — fail loudly, never silently.
         assert len(live_values) >= 10, (
-            f"copilot.generated.session_events.SessionEventType yielded only "
+            f"copilot.session_events.SessionEventType yielded only "
             f"{len(live_values)} string members; SDK 0.3.0 ships 70+. "
             f"Investigate: SDK partially installed, or the canonical enum "
             f"location moved."
@@ -155,7 +151,7 @@ class TestExplicitDropEntriesEmitNoUnknownWarning:
         "event_type",
         [
             # SDK 0.3.0 enum members
-            # (copilot.generated.session_events.SessionEventType) that fell
+            # (copilot.session_events.SessionEventType) that fell
             # through to the unknown-event warning before this PR added
             # explicit DROP entries.
             "auto_mode_switch.requested",

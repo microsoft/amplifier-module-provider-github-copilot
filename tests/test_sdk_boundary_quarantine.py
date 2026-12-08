@@ -178,7 +178,7 @@ class TestSDKImportsRealPath:
 
         When SKIP_SDK_CHECK is not set and copilot is not importable,
         _imports.py must raise ImportError with a message containing
-        'github-copilot-sdk not installed'.
+        'microsoft-copilot-sdk not installed'.
         """
         # Contract: sdk-boundary:Membrane:MUST:5
         original_skip, original_module, original_client_cc = self._save_import_state()
@@ -192,7 +192,7 @@ class TestSDKImportsRealPath:
                 sys.modules.pop(k, None)
 
             with patch.dict("sys.modules", {"copilot": None}):
-                with pytest.raises(ImportError, match="github-copilot-sdk not installed"):
+                with pytest.raises(ImportError, match="microsoft-copilot-sdk not installed"):
                     importlib.import_module(
                         "amplifier_module_provider_github_copilot.sdk_adapter._imports"
                     )
@@ -225,23 +225,28 @@ class TestSDKImportsRealPath:
                 spec=[
                     "CopilotClient",
                     "ModelCapabilitiesOverride",
-                    "ModelLimitsOverride",
+                    "RuntimeConnection",
                 ]
             )
             mock_copilot.CopilotClient = MagicMock(name="CopilotClient")
             mock_copilot.ModelCapabilitiesOverride = MagicMock(name="ModelCapabilitiesOverride")
-            mock_copilot.ModelLimitsOverride = MagicMock(name="ModelLimitsOverride")
+            mock_copilot.RuntimeConnection = MagicMock(name="RuntimeConnection")
 
             mock_copilot_session = MagicMock(spec=["PermissionRequestResult"])
             mock_copilot_session.PermissionRequestResult = mock_prr
 
-            mock_copilot_generated_rpc = MagicMock()
-            mock_copilot_generated_rpc.PermissionDecisionReject = MagicMock(
-                name="PermissionDecisionReject"
+            mock_copilot_rpc = MagicMock(
+                spec=[
+                    "ModelCapabilitiesOverrideLimits",
+                    "ModelsListRequest",
+                    "PermissionDecisionReject",
+                ]
             )
-            mock_copilot_rpc = MagicMock(spec=["ModelsListRequest"])
+            mock_copilot_rpc.ModelCapabilitiesOverrideLimits = MagicMock(
+                name="ModelCapabilitiesOverrideLimits"
+            )
             mock_copilot_rpc.ModelsListRequest = MagicMock(name="ModelsListRequest")
-            mock_copilot_generated = MagicMock()
+            mock_copilot_rpc.PermissionDecisionReject = MagicMock(name="PermissionDecisionReject")
 
             with patch.dict(
                 "sys.modules",
@@ -249,8 +254,6 @@ class TestSDKImportsRealPath:
                     "copilot": mock_copilot,
                     "copilot.session": mock_copilot_session,
                     "copilot.rpc": mock_copilot_rpc,
-                    "copilot.generated": mock_copilot_generated,
-                    "copilot.generated.rpc": mock_copilot_generated_rpc,
                 },
             ):
                 mod = importlib.import_module(
@@ -287,23 +290,28 @@ class TestSDKImportsRealPath:
                 spec=[
                     "CopilotClient",
                     "ModelCapabilitiesOverride",
-                    "ModelLimitsOverride",
+                    "RuntimeConnection",
                 ]
             )
             mock_copilot.CopilotClient = MagicMock(name="CopilotClient")
             mock_copilot.ModelCapabilitiesOverride = MagicMock(name="ModelCapabilitiesOverride")
-            mock_copilot.ModelLimitsOverride = MagicMock(name="ModelLimitsOverride")
+            mock_copilot.RuntimeConnection = MagicMock(name="RuntimeConnection")
 
             mock_copilot_session = MagicMock(spec=["PermissionRequestResult"])
             mock_copilot_session.PermissionRequestResult = MagicMock(name="PermissionRequestResult")
 
-            mock_copilot_generated_rpc = MagicMock()
-            mock_copilot_generated_rpc.PermissionDecisionReject = MagicMock(
-                name="PermissionDecisionReject"
+            mock_copilot_rpc = MagicMock(
+                spec=[
+                    "ModelCapabilitiesOverrideLimits",
+                    "ModelsListRequest",
+                    "PermissionDecisionReject",
+                ]
             )
-            mock_copilot_rpc = MagicMock(spec=["ModelsListRequest"])
+            mock_copilot_rpc.ModelCapabilitiesOverrideLimits = MagicMock(
+                name="ModelCapabilitiesOverrideLimits"
+            )
             mock_copilot_rpc.ModelsListRequest = MagicMock(name="ModelsListRequest")
-            mock_copilot_generated = MagicMock()
+            mock_copilot_rpc.PermissionDecisionReject = MagicMock(name="PermissionDecisionReject")
 
             with patch.dict(
                 "sys.modules",
@@ -311,8 +319,6 @@ class TestSDKImportsRealPath:
                     "copilot": mock_copilot,
                     "copilot.session": mock_copilot_session,
                     "copilot.rpc": mock_copilot_rpc,
-                    "copilot.generated": mock_copilot_generated,
-                    "copilot.generated.rpc": mock_copilot_generated_rpc,
                 },
             ):
                 mod = importlib.import_module(
@@ -469,31 +475,28 @@ class TestSDKConstructorEncapsulation:
         assert result.kind == "reject", f"kind must be 'reject', got {result.kind!r}"
         assert result.feedback is None, f"feedback must be None, got {result.feedback!r}"
 
-    def test_generated_rpc_import_documented(self) -> None:
-        """The generated-rpc carve-out is isolated and visibly marked as debt.
+    def test_private_generated_package_is_never_imported(self) -> None:
+        """Protocol types come from the public ``copilot.rpc``, never the private package.
 
         Contract: sdk-boundary:ImportQuarantine:MUST:7
         """
-        import amplifier_module_provider_github_copilot.sdk_adapter._imports as imports_mod
+        offenders: list[str] = []
+        for path in SDK_ADAPTER_PATH.parent.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                modules = (
+                    [alias.name for alias in node.names]
+                    if isinstance(node, ast.Import)
+                    else [node.module or ""]
+                    if isinstance(node, ast.ImportFrom)
+                    else []
+                )
+                offenders.extend(
+                    f"{path}: {module}"
+                    for module in modules
+                    if module.startswith(("copilot.generated", "copilot._generated"))
+                )
 
-        module_file = imports_mod.__file__
-        if module_file is None:
-            pytest.fail("sdk_adapter._imports must be backed by a source file")
-        source_path = Path(module_file)
-        source = source_path.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        matching_imports = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-            and node.module == "copilot.generated.rpc"
-            and any(alias.name == "PermissionDecisionReject" for alias in node.names)
-        ]
-
-        assert len(matching_imports) == 1
-        import_line = matching_imports[0].lineno
-        preceding_line = source.splitlines()[import_line - 2]
-        assert preceding_line.lstrip().startswith("# TODO(maintainer 2026):")
+        assert offenders == []
 
 
 class TestSDKNoFallbackChains:
@@ -557,7 +560,6 @@ class TestMembraneAPIPattern:
         ".sdk_adapter.tool_capture",
         ".sdk_adapter.types",
         ".sdk_adapter._imports",
-        ".sdk_adapter._spec_utils",
         ".sdk_adapter.model_translation",
     ]
 

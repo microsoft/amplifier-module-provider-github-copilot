@@ -18,8 +18,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-> **No Node.js required.** The Copilot SDK binary is bundled with the Python package
-> and discovered automatically.
+> **No Node.js required.** On first start the SDK downloads the Copilot runtime
+> into its cache (network needed once; reused afterwards).
 
 ## Purpose
 
@@ -35,6 +35,8 @@ Set a GitHub token as an environment variable. The provider checks these in orde
 | 2 | `COPILOT_GITHUB_TOKEN` | Recommended for direct use |
 | 3 | `GH_TOKEN` | GitHub CLI compatible |
 | 4 | `GITHUB_TOKEN` | GitHub Actions compatible |
+
+A `github_token` set in the provider config applies to that provider instance only and wins over these variables.
 
 ### Option 1: `gh` CLI bridge (recommended)
 
@@ -109,7 +111,7 @@ providers:
   - module: provider-github-copilot
     source: git+https://github.com/microsoft/amplifier-module-provider-github-copilot@main
     config:
-      default_model: claude-opus-4.8
+      default_model: claude-opus-5.5
 ```
 
 ## Usage
@@ -119,7 +121,7 @@ providers:
 amplifier run -p github-copilot
 
 # One-shot prompt
-amplifier run -p github-copilot -m claude-sonnet-4.6 "Explain this codebase"
+amplifier run -p github-copilot -m claude-sonnet-5.5 "Explain this codebase"
 
 # List available models
 amplifier provider models github-copilot
@@ -127,52 +129,33 @@ amplifier provider models github-copilot
 
 ## Supported Models
 
-Models are discovered dynamically from the SDK at runtime — the list reflects your GitHub Copilot plan. The tables below show the current public set as of SDK 1.0.15; run `amplifier provider models github-copilot` for the live list. The Context column is the default-tier prompt window; models that advertise a larger long-context tier (shown as `long=` in the live list) are reached by enabling `enable_long_context`.
+The model list comes live from the Copilot catalog, so it follows your GitHub Copilot plan and changes often. By default the provider lists the latest model in each family; older and dated IDs are hidden from the list but still work when named exactly. See [Model recommendations and filters](#model-recommendations-and-filters) to list every ID.
 
-**Routing:**
-
-| Model ID | Context | Max Output | Capabilities |
-| --- | --- | --- | --- |
-| `auto` | 128k | 16k | streaming, tools |
-
-**Anthropic:**
+As of 2026-12-05, Copilot runtime 1.0.119. Run `amplifier provider models github-copilot` for the live list; `list_models(filters={})` shows all 26.
 
 | Model ID | Context | Max Output | Capabilities |
 | --- | --- | --- | --- |
-| `claude-opus-4.8` | 200k | 64k | streaming, tools, vision, thinking |
-| `claude-opus-4.7` | 200k | 64k | streaming, tools, vision, thinking |
-| `claude-opus-4.6` | 200k | 64k | streaming, tools, vision, thinking |
-| `claude-opus-4.5` | 168k | 32k | streaming, tools, vision |
-| `claude-sonnet-5` | 200k | 64k | streaming, tools, vision, thinking |
-| `claude-sonnet-4.6` | 200k | 64k | streaming, tools, vision, thinking |
-| `claude-sonnet-4.5` | 168k | 32k | streaming, tools, vision |
-| `claude-haiku-4.5` | 136k | 64k | streaming, tools, vision |
+| `auto` | 128k | 16k | router; no catalog limits |
+| `claude-opus-5.5` | 200k | 128k | vision, thinking, long=1.13M |
+| `claude-sonnet-5.5` | 200k | 128k | vision, thinking, long=1.06M |
+| `claude-haiku-5.5` | 100k | 128k | vision, thinking, long=1.06M |
+| `gpt-6.2-sol` | 272k | 128k | vision, thinking, long=1.18M |
+| `gpt-6.2-astra` | 272k | 128k | vision, thinking, long=1.18M |
+| `gpt-6.1-terra` | 272k | 128k | vision, thinking, long=1.13M |
+| `gpt-6-luna` | 272k | 128k | vision, thinking, long=1.0M |
+| `gpt-5.6-sol-fast` | 272k | 128k | vision, thinking, long=1.05M |
+| `gpt-5.3-codex` | 272k | 128k | vision, thinking |
+| `gemini-4-neon` | 200k | 65.5k | vision, thinking, long=1.05M |
+| `gemini-4-argon` | 200k | 65.5k | vision, thinking, long=1.05M |
+| `gemini-4-carbon` | 200k | 64k | vision, thinking, long=1.0M |
+| `gemini-4-hydrogen` | 983k | 65.5k | vision, thinking |
+| `grok-4.7` | 200k | 128k | vision, thinking, long=0.63M |
+| `mai-code-2` | 922k | 128k | vision, thinking |
+| `mai-code-2-flash` | 922k | 128k | vision, thinking |
 
-**OpenAI:**
+Limits and capabilities come from the Copilot catalog (k = 1,000 tokens). Context is the default-tier prompt window; `long=` is the larger long-context tier, used when you set `enable_long_context`. Prices (`pricing_details`, USD per million tokens) are in `list_models()` results when the catalog reports them. The table lists what the default `list_models()` returns for one account; yours follows your plan.
 
-| Model ID | Context | Max Output | Capabilities |
-| --- | --- | --- | --- |
-| `gpt-5.6-luna` | 200k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.6-sol` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.6-terra` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.5` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.4` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.3-codex` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5.4-mini` | 272k | 128k | streaming, tools, vision, thinking |
-| `gpt-5-mini` | 128k | 64k | streaming, tools, vision, thinking |
-
-**Google:**
-
-| Model ID | Context | Max Output | Capabilities |
-| --- | --- | --- | --- |
-| `gemini-3.1-pro-preview` | 200k | 64k | streaming, tools, vision, thinking |
-| `gemini-3.5-flash` | 200k | 64k | streaming, tools, vision, thinking |
-
-**MAI:**
-
-| Model ID | Context | Max Output | Capabilities |
-| --- | --- | --- | --- |
-| `mai-code-1-flash-picker` | 128k | 128k | streaming, tools, thinking |
+`auto` is Copilot's server-side router and the packaged default. The catalog reports no limits for it, so the provider uses conservative defaults (128k context, 16k output) and reports the concrete model in `resolved_model` on `llm:response`.
 
 > **Tip:** Want intelligent model selection? Use the [Routing Matrix bundle](https://github.com/microsoft/amplifier-bundle-routing-matrix) to select models by semantic role (`coding`, `reasoning`, `fast`) rather than hardcoding a model ID.
 
@@ -190,14 +173,17 @@ providers:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `default_model` | `"auto"` | Model used when the caller does not specify one. Exact supported IDs remain usable even when omitted from recommendations. `auto` is Copilot's server-side router; the catalog includes it only if the SDK returns it. Unknown catalog limits are `0`, not the conservative inference policy budgets. Set an explicit model ID for reproducible routing. |
-| `reasoning_effort` | `"model default"` | Reasoning effort forwarded to models that support it (e.g. `low`, `medium`, `high`). Both this default and a caller-supplied value are best-effort: forwarded when the model supports it, dropped (field omitted, server uses its own default) when it does not — so a global or inherited effort never breaks delegation to a non-reasoning model. A malformed value (typo, mixed-case) still raises `ConfigurationError`. `"model default"` or unset defers to the model. Run `amplifier provider models github-copilot` for each model's levels. |
+| `default_model` | `"auto"` | Model used when the caller does not specify one. Any exact model ID works, even if the default list hides it. `auto` is Copilot's server-side router. Set an explicit model ID for reproducible routing. |
+| `reasoning_effort` | `"model default"` | Reasoning effort forwarded to models that support it (for example `low`, `medium`, `high`). It is best-effort: a model that does not support the value gets no effort field and uses its own default, so an inherited effort never breaks delegation to a non-reasoning model. A malformed value (typo, mixed case) raises `ConfigurationError`. `"model default"` or unset defers to the model. `amplifier provider models github-copilot` shows each model's levels. |
 | `enable_long_context` | `false` | Default to the model's long-context tier when the caller does not set a `context_tier`. Forwarded to the SDK as `long_context`; ignored by models without a long tier. |
 | `raw` | `false` | Include raw SDK payloads as a `"raw"` field in `llm:request` / `llm:response` events. See [Raw Payload Logging](#raw-payload-logging). |
+| `timeout` | `null` | Request timeout in seconds. `null` waits for completion, cancellation or failure. |
+| `use_streaming` | `true` | Stream responses from the SDK. |
+| `model_filters` | recommended models | Default model-list filters; see [Model recommendations and filters](#model-recommendations-and-filters). |
 
 ### Raw Payload Logging
 
-Set `raw: true` to capture the exact data exchanged with the Copilot SDK before any processing:
+Set `raw: true` to add a redacted summary of each request and response to the events:
 
 ```yaml
 providers:
@@ -206,18 +192,17 @@ providers:
       raw: true
 ```
 
-When enabled, the standard `llm:request` and `llm:response` events include an additional `"raw"` field containing the complete, redacted payload:
+When enabled, the standard `llm:request` and `llm:response` events include an additional `"raw"` field. It is redacted and holds names, schemas and lengths, not message text:
 
 | Event | `"raw"` field contains |
 | --- | --- |
-| `llm:request` | Complete request payload sent to the SDK (model, prompt, tools, system message) |
-| `llm:response` | Complete response object returned by the SDK |
+| `llm:request` | Model, message count, tool names and schemas, max output tokens, system message and prompt lengths |
+| `llm:response` | Text length, content block count, tool call count, finish reason |
 
 Raw payloads pass through `redact_dict()` — tokens and credentials are scrubbed before the field is added to the event.
 
-> **Warning:** Raw events contain the full conversation content including tool definitions
-> and system messages. Use only for deep provider integration debugging. Disable in
-> production to avoid high log volume and potential data exposure.
+> **Warning:** Tool schemas can reveal internal tool design. Use raw only for deep
+> provider integration debugging and disable it in production.
 
 > **Note:** Accepts `true`/`false` (bool) or strings `"true"`, `"1"`, `"yes"` (truthy) /
 > anything else (falsy). The string `"false"` is correctly treated as disabled —
@@ -234,7 +219,8 @@ All errors are translated to typed kernel error types before the retry loop eval
 | Trigger | Kernel Error | Retryable |
 | --- | --- | --- |
 | Circuit breaker open | `ProviderUnavailableError` | No |
-| Authentication or permission failure | `AuthenticationError` | No |
+| Authentication failure (401) | `AuthenticationError` | No |
+| Permission failure (403) | `AccessDeniedError` (an `AuthenticationError` subclass) | No |
 | Rate limit (429) | `RateLimitError` | Yes |
 | Quota or billing limit exceeded | `QuotaExceededError` | No |
 | Request timed out | `LLMTimeoutError` | Yes |
@@ -322,6 +308,7 @@ Emitted immediately before the SDK call.
 | --- | --- | --- |
 | `provider` | string | `"github-copilot"` |
 | `model` | string | Model ID used for this request |
+| `request_id` | string | Per-call ID that Amplifier adopts to correlate this call's events |
 | `message_count` | int | Number of messages in the conversation |
 | `tool_count` | int | Number of tools available |
 | `streaming` | bool | Whether streaming is enabled (default: `true`) |
@@ -337,8 +324,9 @@ Emitted after the SDK call completes (success or error).
 | `model` | string | Model ID |
 | `status` | string | `"ok"` or `"error"` |
 | `duration_ms` | int | Wall-clock time in milliseconds |
-| `usage` | object | `{"input": int, "output": int}` token counts |
+| `usage` | object | Token counts plus `cost_usd`: the exact list-price cost of the whole call (retries and a discarded fake-tool attempt included) as a string, or `null` when a billed attempt had no complete amount |
 | `finish_reason` | string | `"stop"`, `"tool_calls"`, `"length"`, `"content_filter"`, `"end_turn"` |
+| `resolved_model` | string (optional) | Concrete model the runtime chose, for `auto` requests |
 | `content_blocks` | int | Number of content blocks in the response |
 | `tool_calls` | int | Number of structured tool calls returned |
 | `sdk_session_id` | string (optional) | Copilot SDK session ID for log correlation |
@@ -346,13 +334,17 @@ Emitted after the SDK call completes (success or error).
 
 On error: `status`, `error_type`, `error_message` (redacted), `duration_ms`.
 
+### Cost
+
+`cost_usd` is the list price of the whole call, computed from the AI credits Copilot meters (1 credit = $0.01). Plan allowances can lower what you are actually billed. The session total registered with Amplifier (`session.cost`) is reported as unknown when a billed attempt has no complete amount, for example a call that fails or is cancelled after output began.
+
 ### `provider:retry`
 
 See [Retry Events](#retry-events) above.
 
 ## Features
 
-- Streaming support (always on; `llm:request` event reflects this)
+- Streaming support (on by default; set `use_streaming: false` to disable)
 - Tool use (function calling)
 - Extended thinking (on supported models)
 - Vision capabilities (on supported models)
@@ -361,7 +353,7 @@ See [Retry Events](#retry-events) above.
 - Prompt injection prevention — role-marker sequences (`[USER]`, `[SYSTEM]`, etc.) in user content and historical tool call IDs, names, and arguments are escaped before the request reaches the SDK
 - Tool sequence repair — orphaned tool calls are automatically repaired with synthetic results before LLM submission (see [Tool Sequence Repair](#tool-sequence-repair))
 - All log output and observability events pass through secret redaction (tokens, Bearer headers, GitHub token formats, API keys, JWTs, PEM blocks)
-- Raw payload logging — full SDK request/response capture for deep debugging (see [Raw Payload Logging](#raw-payload-logging))
+- Raw payload logging — request/response shape (names, schemas, lengths) for deep debugging (see [Raw Payload Logging](#raw-payload-logging))
 
 ## Contract
 
@@ -376,17 +368,17 @@ See [Retry Events](#retry-events) above.
 
 ## Architecture
 
-The provider uses a singleton SDK client shared across all instances, with ephemeral sessions created per `complete()` call and destroyed after each request. Tool execution remains the orchestrator's responsibility — the provider never executes tools directly.
+The provider shares one SDK client per credential (instances with the same `github_token` share a client; a different token gets its own), with ephemeral sessions created per `complete()` call and destroyed after each request. Tool execution remains the orchestrator's responsibility — the provider never executes tools directly.
 
 For module structure, design decisions, and contract index see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Context-safety limitations
 
-- The context values in [Supported Models](#supported-models) are model-window
-  metadata: the provider obtains the selected model's default-tier (or opted-in
-  long-tier) prompt budget from SDK model discovery. They are not a per-request
-  admission decision or a backend acceptance guarantee.
-- GitHub Copilot SDK 1.0.15 exposes experimental `context_info` and
+- The context values in the live model list are model-window metadata: the
+  provider takes the selected model's default-tier (or opted-in long-tier)
+  prompt budget from the catalog. They are not a per-request admission decision
+  or a backend acceptance guarantee.
+- Copilot SDK 2.0.6 exposes experimental `context_info` and
   `recompute_context_tokens` operations only for an already-created SDK
   session. They do not accept arbitrary next-request content, so this provider
   does not advertise a native `provider_count` preflight measurement.
@@ -399,12 +391,10 @@ For module structure, design decisions, and contract index see [docs/ARCHITECTUR
 
 The provider translates all SDK errors to typed kernel errors before they reach the caller. Each `complete()` call uses an independent session — no state accumulates between requests. The shared client and disk model cache persist across requests by design.
 
-`list_models()` always uses the current bound client's typed SDK `listModels` RPC.
-It neither reads nor warms disk, provider or wrapper caches, and never substitutes
-static models. A genuine empty response returns `[]`; failures raise typed,
-sanitized errors. The separate legacy inference capability lookup is unchanged.
-Catalog capability flags come from the SDK; an absent flag is not a fabricated
-positive claim. Provider-level streaming support remains separate.
+`list_models()` always asks the SDK for the current catalog. It never reads or
+writes a disk cache and never substitutes a static list. An empty catalog
+returns `[]`; a failure raises a typed, sanitized error. Capability flags come
+from the SDK, and a flag the SDK does not report is left unset.
 
 ### Model recommendations and filters
 
@@ -422,16 +412,14 @@ configured policy, never merges it. Filters are copied before I/O; invalid keys,
 patterns and flags fail early. Globs are case-insensitive and OS-independent;
 exclusion wins and returned endpoint IDs remain byte-exact.
 
-Latest-per-family compares numeric versions only within the same vendor, family,
-tier and route. For example, a **controlled test inventory**, not a live entitlement
-claim, retains GPT-6 Astra/Luna/Terra and GPT-5.10 Sol; Claude 5.5
-Opus/Sonnet/Haiku; Grok 4.7 and 4.7 Fast; and MAI Code 2 Flash and its picker route.
-It does not rank those tiers by price or quality. A preview remains distinct.
-An alias beats its matching snapshot; snapshot-only ties retain the newest date.
-Unrecognized names are conservatively retained, even by default. No model name
-is manufactured. `get_model_list_info()` describes all active policy locally
-using the version-1 selector metadata (`filters_schema`, `default_filters`,
-`unfiltered`, `override`). Filters never change explicit inference selection.
+`latest_per_family` compares version numbers only within the same vendor, family,
+tier and route, so each tier (for example Opus, Sonnet and Haiku) keeps its own
+latest model. It does not rank tiers by price or quality. A preview stays
+distinct. An alias beats its matching dated snapshot; with snapshots only, the
+newest date wins. Names the provider does not recognize are always kept.
+`get_model_list_info()` returns the active filter schema and defaults
+(`filters_schema`, `default_filters`, `unfiltered`, `override`). Filters only
+change what is listed, never which model a request can name.
 
 ## Tool Sequence Repair
 
@@ -550,10 +538,11 @@ python -m pytest tests/ -m live -v --tb=short
 | Error | Cause | Solution |
 |-------|-------|----------|
 | `Copilot SDK not installed` | Provider module not installed | Run `amplifier provider install github-copilot` |
-| `Not authenticated to GitHub Copilot` | Token not set | **Linux/macOS:** `export GITHUB_TOKEN=$(gh auth token)` **Windows:** `$env:GITHUB_TOKEN = (gh auth token)` |
+| `AuthenticationError` or `AccessDeniedError` | Token missing, expired or without Copilot access | **Linux/macOS:** `export GITHUB_TOKEN=$(gh auth token)` **Windows:** `$env:GITHUB_TOKEN = (gh auth token)` |
 | `gh: command not found` | GitHub CLI missing | [Install gh CLI](https://cli.github.com/) |
-| Missing model recommendation | Default filters or bound account | Try `list_models(filters={})` for unfiltered current inventory. Check the bound SDK account if still absent; catalog listing does not use disk cache. |
-| `Permission denied` on SDK binary | `uv` stripped execute bits | Provider auto-repairs on startup; if it fails, run `chmod +x <path-to-copilot-binary>` (Linux/macOS only) |
+| A model is missing from the list | The default list shows only the latest model per family, or your plan lacks it | Try `list_models(filters={})` for every current ID. If it is still absent, your account does not have it. |
+| `Required dependency 'microsoft-copilot-sdk' is not installed` or `RuntimeConnection has no attribute 'for_spawned_stdio'` | Environment still holds the old `github-copilot-sdk` | Run `amplifier update`, then `amplifier provider install github-copilot --force`; see [MIGRATION.md](MIGRATION.md) |
+| First run fails offline | The runtime is downloaded on first start | Run once with network access; the runtime is cached afterwards |
 
 ### Common Mistake
 
@@ -578,10 +567,10 @@ Running `amplifier init` before authentication:
 ## Dependencies
 
 - `amplifier-core` (provided by Amplifier runtime, not installed separately)
-- `github-copilot-sdk==1.0.15`
+- `microsoft-copilot-sdk==2.0.6`
 - `pyyaml>=6.0`
 
-> **Note:** `github-copilot-sdk` is installed automatically when you install or initialize
+> **Note:** `microsoft-copilot-sdk` is installed automatically when you install or initialize
 > the provider via Amplifier (`amplifier provider install github-copilot` or `amplifier init`).
 > It is not bundled with the main `amplifier` package.
 

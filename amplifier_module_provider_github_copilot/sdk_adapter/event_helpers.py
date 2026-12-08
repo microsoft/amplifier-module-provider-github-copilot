@@ -14,6 +14,8 @@ Two-Medium Architecture: Event type sets loaded from config/data/events.yaml
 
 from __future__ import annotations
 
+from decimal import Decimal
+from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -134,7 +136,70 @@ def is_usage_event(event_type: str | None, *, usage_events: Set[str] | None = No
     return type_lower in {"assistant.usage", "usage_update"}
 
 
-def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
+def _resolved_auto_model(data: Any) -> str | None:
+    """Return the model the runtime chose for an ``auto`` request, else ``None``.
+
+    ``assistant.usage`` carries ``is_auto`` and the concrete ``model`` the
+    router picked. For explicit model requests ``model`` merely echoes the
+    request, so it is not reported.
+    """
+    if isinstance(data, dict):
+        typed = cast(dict[str, Any], data)
+        is_auto, model = typed.get("is_auto"), typed.get("model")
+    else:
+        is_auto, model = getattr(data, "is_auto", None), getattr(data, "model", None)
+    if is_auto is True and isinstance(model, str) and model:
+        return model
+    return None
+
+
+def _metered_billing(data: Any) -> dict[str, Any]:
+    """Return the runtime-metered billing fields of an ``assistant.usage`` payload.
+
+    ``total_nano_aiu`` is reported only when ``ai_credits_status`` is
+    ``complete``; a ``partial`` or ``unavailable`` status means the amount is
+    not a full measure of the call, so it is treated as unknown (``None``).
+    ``premium_request_multiplier`` is the SDK ``cost`` field, which is a
+    request multiplier and not money.
+    """
+    if isinstance(data, dict):
+        typed = cast(dict[str, Any], data)
+        status, usage, multiplier = (
+            typed.get("ai_credits_status"),
+            typed.get("copilot_usage"),
+            typed.get("cost"),
+        )
+        nano = cast(dict[str, Any], usage).get("total_nano_aiu") if usage else None
+    else:
+        status, usage, multiplier = data.ai_credits_status, data.copilot_usage, data.cost
+        nano = usage.total_nano_aiu if usage is not None else None
+    if isinstance(status, Enum):
+        status = status.value
+    return {
+        "total_nano_aiu": _nano_aiu(nano) if status == "complete" else None,
+        "premium_request_multiplier": multiplier,
+    }
+
+
+def _usage_finish_reason(data: Any) -> str | None:
+    """The runtime's own finish reason for one API call, when it reports one."""
+    value = (
+        data.get("finish_reason")
+        if isinstance(data, dict)
+        else getattr(data, "finish_reason", None)
+    )
+    return value if isinstance(value, str) and value else None
+
+
+def _nano_aiu(value: Any) -> Decimal | None:
+    """Return a metered amount, or None when it is absent, non-finite or negative."""
+    if value is None:
+        return None
+    amount = Decimal(str(value))
+    return amount if amount.is_finite() and amount >= 0 else None
+
+
+def extract_usage_data(sdk_event: Any) -> dict[str, Any] | None:
     """Extract token usage fields from a Copilot SDK ``assistant.usage`` event.
 
     Handles both dict events (used in tests) and real SDK object events that
@@ -142,6 +207,9 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
     kernel ``Usage`` constructor.
 
     Fields returned:
+
+    * ``finish_reason`` (str | None) — the runtime's reason for this API call
+      (``stop``, ``length``, ``content_filter``); ``None`` when not reported.
 
     * ``input_tokens`` (int, required) — equal to the SDK ``inputTokens`` field
       minus ``cacheWriteTokens`` (treated as ``0`` when absent or ``None``).
@@ -199,8 +267,20 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
       ``assistant.usage`` events both carry this field (observed as ``0`` in
       production logs). Extracted unconditionally so the implementation handles
       non-zero values if the SDK begins populating them.
+    * ``reasoning_tokens`` (int | None) — thinking tokens reported by the runtime
+      for reasoning models; ``None`` when absent. The count is a breakdown of
+      ``output_tokens``, not an addition to it.
+    * ``resolved_model`` (str | None) — the concrete model the runtime chose
+      when the request was ``auto``; ``None`` for explicit model requests.
+    * ``total_nano_aiu`` (Decimal | None) — the runtime-metered cost of the call
+      in nano AI units; ``None`` unless the runtime reports
+      ``ai_credits_status == "complete"``.
+    * ``premium_request_multiplier`` (float | None) — the SDK ``cost`` field, a
+      premium-request multiplier, not money.
 
-    Contract: streaming-contract:usage:MUST:2, streaming-contract:usage:MUST:3
+    Contract: streaming-contract:usage:MUST:2, streaming-contract:usage:MUST:3,
+    streaming-contract:usage:MUST:4, streaming-contract:usage:MUST:5,
+    streaming-contract:usage:MUST:6
 
     Args:
         sdk_event: SDK event — either a ``dict`` with a ``"data"`` key or an
@@ -218,7 +298,11 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
             typed_data = cast(dict[str, Any], data)
             input_tokens: Any = typed_data.get("input_tokens")
             output_tokens: Any = typed_data.get("output_tokens")
-            if input_tokens is not None or output_tokens is not None:
+            if (
+                input_tokens is not None
+                or output_tokens is not None
+                or _usage_finish_reason(typed_data)
+            ):
                 in_tok = int(input_tokens) if input_tokens else 0
                 out_tok = int(output_tokens) if output_tokens else 0
                 # Cache fields: preserve None vs 0 distinction.
@@ -230,6 +314,8 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
                 cache_write: int | None = (
                     int(raw_cache_write) if raw_cache_write is not None else None
                 )
+                raw_reasoning: Any = typed_data.get("reasoning_tokens")
+                reasoning: int | None = int(raw_reasoning) if raw_reasoning is not None else None
                 # Contract: streaming-contract:usage:MUST:3 — kernel
                 # Usage.input_tokens equals the SDK billing total minus
                 # cache_write_tokens; cache_read remains inside input_tokens
@@ -246,6 +332,14 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
                     # Contract: streaming-contract:usage:MUST:2
                     "cache_read_tokens": cache_read,
                     "cache_write_tokens": cache_write,
+                    # Contract: streaming-contract:usage:MUST:4
+                    "reasoning_tokens": reasoning,
+                    # Contract: streaming-contract:usage:MUST:5
+                    "resolved_model": _resolved_auto_model(data),
+                    # Contract: streaming-contract:FinishReason:MUST:7
+                    "finish_reason": _usage_finish_reason(data),
+                    # Contract: streaming-contract:usage:MUST:6
+                    **_metered_billing(data),
                 }
         return None
 
@@ -257,13 +351,15 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
     if data is not None:
         input_tokens = getattr(data, "input_tokens", None)
         output_tokens = getattr(data, "output_tokens", None)
-        if input_tokens is not None or output_tokens is not None:
+        if input_tokens is not None or output_tokens is not None or _usage_finish_reason(data):
             in_tok = int(input_tokens) if input_tokens else 0
             out_tok = int(output_tokens) if output_tokens else 0
             raw_cache_read = getattr(data, "cache_read_tokens", None)
             raw_cache_write = getattr(data, "cache_write_tokens", None)
             cache_read = int(raw_cache_read) if raw_cache_read is not None else None
             cache_write = int(raw_cache_write) if raw_cache_write is not None else None
+            raw_reasoning = getattr(data, "reasoning_tokens", None)
+            reasoning = int(raw_reasoning) if raw_reasoning is not None else None
             # Contract: streaming-contract:usage:MUST:3 — kernel
             # Usage.input_tokens equals the SDK billing total minus
             # cache_write_tokens; cache_read remains inside input_tokens
@@ -277,6 +373,14 @@ def extract_usage_data(sdk_event: Any) -> dict[str, int | None] | None:
                 # Contract: streaming-contract:usage:MUST:2
                 "cache_read_tokens": cache_read,
                 "cache_write_tokens": cache_write,
+                # Contract: streaming-contract:usage:MUST:4
+                "reasoning_tokens": reasoning,
+                # Contract: streaming-contract:usage:MUST:5
+                "resolved_model": _resolved_auto_model(data),
+                # Contract: streaming-contract:FinishReason:MUST:7
+                "finish_reason": _usage_finish_reason(data),
+                # Contract: streaming-contract:usage:MUST:6
+                **_metered_billing(data),
             }
 
     return None

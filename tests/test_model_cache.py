@@ -37,7 +37,7 @@ from amplifier_module_provider_github_copilot.models import CopilotModelInfo
 def make_cache_data(model_id: str = "claude-sonnet-4-5") -> dict[str, Any]:
     """Create mock cache data for testing."""
     return {
-        "version": "1.1",
+        "version": "1.2",
         "timestamp": time.time(),
         "models": [
             {
@@ -325,7 +325,7 @@ class TestCachePolicy:
         # Item one second inside the jittered window: fresh.
         fresh_age = effective_ttl - 1
         fresh_data: dict[str, Any] = {
-            "version": "1.1",
+            "version": "1.2",
             "timestamp": time.time() - fresh_age,
             "models": [
                 {
@@ -585,7 +585,7 @@ class TestReadCacheErrorHandling:
         # Contract: behaviors:ModelDiscoveryError:MUST:1
         """
         cache_file = tmp_path / "missing_models.json"
-        cache_data = '{"version": "1.1", "timestamp": ' + str(time.time()) + "}"
+        cache_data = '{"version": "1.2", "timestamp": ' + str(time.time()) + "}"
         cache_file.write_text(cache_data, encoding="utf-8")
 
         result = read_cache(cache_file=cache_file)
@@ -725,7 +725,7 @@ class TestReadCachePartialRecovery:
         """
         cache_data = {
             "timestamp": time.time(),
-            "version": "1.1",
+            "version": "1.2",
             "models": [
                 {
                     "id": "good-model",
@@ -783,7 +783,7 @@ class TestReadCachePartialRecovery:
         """
         cache_data = {
             "timestamp": time.time(),
-            "version": "1.1",
+            "version": "1.2",
             "models": [
                 {
                     "id": "model-a",
@@ -817,13 +817,13 @@ class TestReadCacheVersionCheck:
     """
 
     def test_supported_version_accepted(self, tmp_path: Path) -> None:
-        """Cache with version='1.1' is accepted and parsed normally.
+        """Cache with version="1.2" is accepted and parsed normally.
 
         # Contract: behaviors:ModelCache:SHOULD:2
         """
         cache_data = {
             "timestamp": time.time(),
-            "version": "1.1",
+            "version": "1.2",
             "models": [
                 {
                     "id": "model-v1",
@@ -896,6 +896,14 @@ class TestReadCacheVersionCheck:
         data["version"] = "1.0"
         data["models"][0]["max_output_tokens"] = 16_384
         cache_file = tmp_path / "old_output_limits.json"
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+        assert read_cache(cache_file) is None
+
+    def test_pre_pricing_cache_forces_refresh(self, tmp_path: Path) -> None:
+        data = make_cache_data("claude-opus-5.5")
+        data["version"] = "1.1"
+        cache_file = tmp_path / "pre_pricing.json"
         cache_file.write_text(json.dumps(data), encoding="utf-8")
 
         assert read_cache(cache_file) is None
@@ -1018,3 +1026,68 @@ class TestTierWindowCacheRoundTrip:
         info = result[0]
         assert info.context_window_default == 0
         assert info.context_window_long == 0
+        assert info.pricing is None
+
+
+class TestPricingCacheRoundTrip:
+    """List prices survive write -> read exactly; a malformed entry is skipped."""
+
+    @staticmethod
+    def _priced_model(model_id: str, pricing: Any) -> CopilotModelInfo:
+        return CopilotModelInfo(
+            id=model_id,
+            name=model_id,
+            context_window=200_000,
+            max_output_tokens=32_000,
+            pricing=pricing,
+        )
+
+    def test_pricing_round_trips_exactly(self, tmp_path: Path) -> None:
+        from decimal import Decimal
+
+        from amplifier_module_provider_github_copilot.sdk_adapter import (
+            ModelPricing,
+            TokenRates,
+        )
+
+        standard = TokenRates(
+            Decimal("0.125"), Decimal("1"), Decimal("0.0125"), Decimal("0.15"), Decimal("0.2")
+        )
+        longer = TokenRates(
+            Decimal("0.25"), Decimal("2"), Decimal("0.025"), Decimal("0.3"), Decimal("0.4")
+        )
+        tiered = ModelPricing(standard, longer, 100_000)
+        cache_file = tmp_path / "models_cache.json"
+        write_cache(
+            [self._priced_model("tiered", tiered), self._priced_model("unpriced", None)],
+            cache_file,
+        )
+
+        result = read_cache(cache_file)
+
+        assert isinstance(result, list)
+        assert [m.pricing for m in result] == [tiered, None]
+
+    @pytest.mark.parametrize(
+        "pricing",
+        [
+            {"standard": {"input": "not-a-number"}, "long_context": None, "threshold_tokens": 0},
+            {"standard": [], "long_context": None, "threshold_tokens": 0},
+            {"standard": {}, "long_context": None, "threshold_tokens": "unknown"},
+        ],
+    )
+    def test_malformed_pricing_skips_only_that_entry(
+        self, tmp_path: Path, pricing: dict[str, Any]
+    ) -> None:
+        good = make_cache_data("good")["models"][0]
+        bad = make_cache_data("bad")["models"][0]
+        bad["pricing"] = pricing
+        data = make_cache_data()
+        data["models"] = [good, bad]
+        cache_file = tmp_path / "models_cache.json"
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+
+        result = read_cache(cache_file)
+
+        assert isinstance(result, list)
+        assert [m.id for m in result] == ["good"]

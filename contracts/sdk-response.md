@@ -1,11 +1,11 @@
 # SDK Response Contract
 
 **Status**: Active
-**Version**: 1.1 (Anchors-Added)
+**Version**: 1.2 (SDK 2.0 import path)
 
 ## Overview
 
-This contract defines the expected shapes of SDK responses from `github-copilot-sdk` and the extraction requirements for the provider.
+This contract defines the expected shapes of SDK responses from `microsoft-copilot-sdk` and the extraction requirements for the provider.
 
 ## Test Anchors
 
@@ -34,7 +34,7 @@ Response
     └── model: str       # e.g., "gpt-4o"
 ```
 
-**Key Type**: `copilot.generated.session_events.Data`
+**Key Type**: `copilot.session_events.Data` (the provider duck-types the response and never imports it)
 
 ### MUST Constraints
 

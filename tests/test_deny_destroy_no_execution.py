@@ -234,7 +234,7 @@ class TestSDKNeverExecutesTools:
 
         kwargs = mock_sdk_client.create_session.call_args.kwargs
         assert "hooks" in kwargs, "NoExecution:MUST:3 — hooks must be in session config"
-        assert "on_pre_tool_use" in kwargs["hooks"], (
+        assert "on_pre_tool_use" in kwargs["hooks"]["handlers"], (
             "NoExecution:MUST:3 — on_pre_tool_use deny hook must be installed"
         )
 
