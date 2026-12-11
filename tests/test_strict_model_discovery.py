@@ -255,6 +255,41 @@ async def test_current_ids_exact_metadata_preserved_selection_ignored(
     assert_caches_untouched(boundary)
 
 
+async def test_gpt_6_3_uses_account_metadata_and_preserves_other_families(
+    inventory_boundary: SimpleNamespace,
+) -> None:
+    """A release needs no SDK bump or fabricated public-API catalog row."""
+    boundary = inventory_boundary
+    # Deliberately different from public API limits/efforts: the account wins.
+    model = make_sdk_model_info(
+        model_id="gpt-6.3-astra",
+        name="Account Astra",
+        context_window=300000,
+        max_prompt_tokens=260000,
+        supports_reasoning_effort=True,
+        supported_reasoning_efforts=["high", "max"],
+        default_reasoning_effort="high",
+    )
+    boundary.rpc_list.return_value = SimpleNamespace(
+        models=[
+            model,
+            make_sdk_model_info(model_id="gpt-6.2-astra"),
+            make_sdk_model_info(model_id="gpt-6.2-sol"),
+        ]
+    )
+    result = await boundary.provider.list_models(filters={"latest_per_family": True})
+    assert [item.id for item in result] == ["gpt-6.2-sol", "gpt-6.3-astra"]
+    astra = result[1]
+    assert astra.display_name == "Account Astra"
+    # The public projection intentionally reports usable prompt capacity.
+    assert astra.context_window == 260000
+    assert astra.defaults["reasoning_effort"] == "high"
+    assert astra.defaults["supported_reasoning_efforts"] == ["high", "max"]
+    boundary.rpc_list.return_value = SimpleNamespace(models=[])
+    assert await boundary.provider.list_models() == []
+    assert_caches_untouched(boundary)
+
+
 async def test_repeated_probes_reach_rpc_and_empty_remains_empty(
     inventory_boundary: SimpleNamespace,
 ) -> None:
