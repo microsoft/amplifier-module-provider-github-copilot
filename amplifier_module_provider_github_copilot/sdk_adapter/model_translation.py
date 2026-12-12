@@ -111,6 +111,10 @@ class CopilotModelInfo:
             0 => no long tier (enable_long_context becomes a no-op for the model).
         pricing: List prices from billing.token_prices (USD per million tokens),
             or None when the catalog does not carry a complete price set.
+        picker_category: SDK model_picker_category value (e.g., "lightweight",
+            "versatile", "powerful"), or None when omitted by the SDK.
+        picker_price_category: SDK model_picker_price_category value (e.g.,
+            "low", "medium", "high", "very_high"), or None when omitted.
     """
 
     id: str
@@ -125,6 +129,16 @@ class CopilotModelInfo:
     context_window_long: int = 0
     supports_tools: bool = False
     pricing: ModelPricing | None = None
+    picker_category: str | None = None
+    picker_price_category: str | None = None
+
+
+def _enum_str(value: Any) -> str | None:
+    """Normalize an optional SDK enum or string value to lowercase text."""
+    if value is None:
+        return None
+    raw = getattr(value, "value", value)
+    return raw.lower() if isinstance(raw, str) and raw else None
 
 
 def _token_rates(prices: Any, batch_size: int) -> TokenRates | None:
@@ -329,6 +343,9 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
         context_window_default = default_context
     context_window_long = billing_long if billing_long is not None else context_window_default
 
+    picker_category = _enum_str(getattr(sdk_model, "model_picker_category", None))
+    picker_price_category = _enum_str(getattr(sdk_model, "model_picker_price_category", None))
+
     return CopilotModelInfo(
         id=sdk_model.id,
         name=sdk_model.name,
@@ -342,4 +359,6 @@ def sdk_model_to_copilot_model(sdk_model: Any, *, policy_defaults: bool = True) 
         context_window_long=context_window_long,
         supports_tools=supports_tools,
         pricing=pricing,
+        picker_category=picker_category,
+        picker_price_category=picker_price_category,
     )

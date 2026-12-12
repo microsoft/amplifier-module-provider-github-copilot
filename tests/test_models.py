@@ -1899,3 +1899,159 @@ class TestTierAwareModelDisplay:
         )
         assert result.defaults.get("reasoning_effort") == "medium"
         assert result.defaults.get("supported_reasoning_efforts") == ["low", "medium", "high"]
+
+
+class TestFastCheapCapabilityTags:
+    """Fast/cheap capability tags in copilot_model_to_amplifier_model().
+
+    Contract: sdk-boundary:ModelDiscovery:MUST:3
+    """
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "claude-haiku-4.5",
+            "claude-haiku-5.5",
+            "claude-3.5-haiku",
+            "claude-3-5-haiku-20241022",
+            "gpt-6-luna",
+            "gpt-6.1-luna",
+            "gpt-6-luna-2026-11-01",
+            "gemini-2.5-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "mai-code-2-flash",
+            "mai-code-2-flash-picker",
+            "gpt-4o-mini",
+            "gpt-4.1-mini",
+            "gpt-5-mini",
+            "gpt-6-mini",
+            "gpt-6-codex-mini",
+            "o3-mini",
+            "o4-mini",
+            "gpt-4.1-nano",
+            "gpt-5-nano",
+            "gpt-6-nano",
+            "private/GPT-6-Mini",
+        ],
+    )
+    @pytest.mark.parametrize("catalog", [False, True])
+    def test_lightweight_models_tagged_fast_and_cheap(self, model_id: str, catalog: bool) -> None:
+        from amplifier_module_provider_github_copilot.models import (
+            CopilotModelInfo,
+            copilot_model_to_amplifier_model,
+        )
+
+        model = CopilotModelInfo(
+            id=model_id,
+            name=model_id,
+            context_window=200_000,
+            max_output_tokens=16_000,
+        )
+        result = copilot_model_to_amplifier_model(model, catalog=catalog)
+        assert "fast" in result.capabilities
+        assert "cheap" in result.capabilities
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "auto",
+            "gpt-5.6-sol-fast",
+            "gpt-6-sol-fast",
+            "claude-opus-4.8-fast",
+            "claude-sonnet-5-fast",
+            "gpt-6-astra-fast",
+            "gpt-6-terra-fast",
+            "claude-opus-5.5",
+            "claude-sonnet-5.5",
+            "claude-fable-5.1",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-6-terra",
+            "gpt-6-codex",
+            "gemini-3-pro",
+            "o4-mini-deep-research",
+            "UnknownVendor-Canary",
+        ],
+    )
+    @pytest.mark.parametrize("catalog", [False, True])
+    def test_flagship_speed_tier_and_auto_not_tagged_fast_or_cheap(
+        self, model_id: str, catalog: bool
+    ) -> None:
+        from amplifier_module_provider_github_copilot.models import (
+            CopilotModelInfo,
+            copilot_model_to_amplifier_model,
+        )
+
+        model = CopilotModelInfo(
+            id=model_id,
+            name=model_id,
+            context_window=200_000,
+            max_output_tokens=32_000,
+        )
+        result = copilot_model_to_amplifier_model(model, catalog=catalog)
+        assert "fast" not in result.capabilities
+        assert "cheap" not in result.capabilities
+
+    def test_sdk_picker_categories_drive_fast_and_cheap_tags(self) -> None:
+        from types import SimpleNamespace
+
+        from copilot.rpc import ModelPickerCategory, ModelPickerPriceCategory
+
+        from amplifier_module_provider_github_copilot.models import (
+            copilot_model_to_amplifier_model,
+            sdk_model_to_copilot_model,
+        )
+
+        # Lightweight category with low price -> fast + cheap, even on unfamiliar ID
+        lightweight_low = make_sdk_model_info(model_id="grok-code-fast-1", name="Grok Code Fast")
+        lightweight_low.model_picker_category = ModelPickerCategory.LIGHTWEIGHT  # type: ignore[attr-defined]
+        lightweight_low.model_picker_price_category = ModelPickerPriceCategory.LOW  # type: ignore[attr-defined]
+        mapped_low = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(lightweight_low, policy_defaults=False), catalog=True
+        )
+        assert "fast" in mapped_low.capabilities
+        assert "cheap" in mapped_low.capabilities
+
+        # Lightweight category with medium price -> fast only (not cheap)
+        lightweight_med = make_sdk_model_info(model_id="custom-swift-1", name="Custom Swift")
+        lightweight_med.model_picker_category = ModelPickerCategory.LIGHTWEIGHT  # type: ignore[attr-defined]
+        lightweight_med.model_picker_price_category = ModelPickerPriceCategory.MEDIUM  # type: ignore[attr-defined]
+        mapped_med = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(lightweight_med, policy_defaults=False), catalog=True
+        )
+        assert "fast" in mapped_med.capabilities
+        assert "cheap" not in mapped_med.capabilities
+
+        # Powerful category -> never fast, even if ID looks speed-tiered
+        powerful = make_sdk_model_info(model_id="gpt-5.6-sol-fast", name="GPT 5.6 Sol Fast")
+        powerful.model_picker_category = ModelPickerCategory.POWERFUL  # type: ignore[attr-defined]
+        powerful.model_picker_price_category = ModelPickerPriceCategory.HIGH  # type: ignore[attr-defined]
+        mapped_powerful = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(powerful, policy_defaults=False), catalog=True
+        )
+        assert "fast" not in mapped_powerful.capabilities
+        assert "cheap" not in mapped_powerful.capabilities
+
+        # Versatile category with low price -> cheap only, not fast
+        versatile_low = make_sdk_model_info(model_id="gpt-5-standard", name="GPT 5 Standard")
+        versatile_low.model_picker_category = ModelPickerCategory.VERSATILE  # type: ignore[attr-defined]
+        versatile_low.model_picker_price_category = ModelPickerPriceCategory.LOW  # type: ignore[attr-defined]
+        mapped_versatile = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(versatile_low, policy_defaults=False), catalog=True
+        )
+        assert "fast" not in mapped_versatile.capabilities
+        assert "cheap" in mapped_versatile.capabilities
+
+        # "auto" stays untagged even if SDK picker fields are populated
+        auto_sdk = SimpleNamespace(
+            id="auto",
+            name="Auto",
+            capabilities=None,
+            model_picker_category=ModelPickerCategory.LIGHTWEIGHT,
+            model_picker_price_category=ModelPickerPriceCategory.LOW,
+        )
+        mapped_auto = copilot_model_to_amplifier_model(
+            sdk_model_to_copilot_model(auto_sdk, policy_defaults=False), catalog=True
+        )
+        assert mapped_auto.capabilities == []

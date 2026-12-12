@@ -13,6 +13,7 @@ Type Translation Chain:
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from ._identity import PROVIDER_ID
@@ -164,6 +165,42 @@ def _pricing_details(pricing: ModelPricing | None) -> dict[str, Any] | None:
     return details
 
 
+_MODEL_TOKEN_SPLIT = re.compile(r"[-_/.:]+")
+_LIGHTWEIGHT_TIER_TOKENS = frozenset({"haiku", "luna", "flash", "mini", "nano"})
+_FLAGSHIP_TIER_TOKENS = frozenset(
+    {"opus", "sonnet", "sol", "astra", "terra", "fable", "pro", "deep"}
+)
+
+
+def _tier_capability_tags(model: CopilotModelInfo) -> tuple[str, ...]:
+    """Return lightweight/low-cost capability tags ("fast", "cheap") for a model.
+
+    Prefers SDK-reported picker categories when present and falls back to
+    conservative model-ID tier tokens when picker metadata is absent.
+    Never tags the synthetic ``auto`` router or flagship/speed-tier models
+    (e.g., ``gpt-5.6-sol-fast``, ``claude-opus-*``, ``gpt-6-astra``).
+    """
+    model_id = model.id.strip().casefold()
+    if not model_id or model_id == "auto":
+        return ()
+
+    category = model.picker_category
+    price = model.picker_price_category
+
+    if category == "lightweight":
+        return ("fast", "cheap") if price in (None, "low") else ("fast",)
+    if category in ("powerful", "versatile"):
+        return ("cheap",) if price == "low" else ()
+
+    tokens = set(_MODEL_TOKEN_SPLIT.split(model_id))
+    if not (tokens & _FLAGSHIP_TIER_TOKENS) and (tokens & _LIGHTWEIGHT_TIER_TOKENS):
+        return ("fast",) if price in ("high", "very_high") else ("fast", "cheap")
+
+    if price == "low":
+        return ("cheap",)
+    return ()
+
+
 def copilot_model_to_amplifier_model(
     model: CopilotModelInfo, *, catalog: bool = False
 ) -> CopilotAmplifierModelInfo:
@@ -179,6 +216,7 @@ def copilot_model_to_amplifier_model(
         + "reasoning=<levels> default=<d>" if supports_reasoning_effort and
           supported_reasoning_efforts is non-empty (default= omitted when None)
         + "long=<x>M" if context_window_long > context_window_default > 0
+        + "fast" / "cheap" for lightweight/low-cost tiers (never "auto")
 
     Context column:
         context_window = context_window_default if context_window_default > 0
@@ -230,6 +268,8 @@ def copilot_model_to_amplifier_model(
         # default-tier prompt budget; the two bases are intentionally different.
         long_total = model.context_window_long + model.max_output_tokens
         capabilities.append(f"long={_format_long_millions(long_total)}")
+
+    capabilities.extend(_tier_capability_tags(model))
 
     # Build defaults dict (model-specific config — machine-readable source of truth)
     defaults: dict[str, Any] = {}

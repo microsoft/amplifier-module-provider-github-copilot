@@ -361,3 +361,120 @@ async def test_hidden_exact_model_inference_parameters_are_unchanged(
     assert calls[0]["reasoning_effort"] == "high"
     assert calls[0]["max_tokens"] == 1234
     assert request.model_dump() == original
+
+
+async def test_list_models_advertises_fast_and_cheap_capabilities(
+    real_model_discovery: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """list_models() exposes fast/cheap tags for lightweight tiers and excludes flagships/auto."""
+    from copilot.rpc import ModelsListRequest, ServerRpc
+
+    payload = {
+        "models": [
+            {
+                "id": "auto",
+                "name": "Auto",
+            },
+            {
+                "id": "claude-haiku-5.5",
+                "name": "Claude Haiku 5.5",
+                "modelPickerCategory": "lightweight",
+                "modelPickerPriceCategory": "low",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": True, "reasoningEffort": False},
+                },
+            },
+            {
+                "id": "gpt-6-luna",
+                "name": "GPT-6 Luna",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": True, "reasoningEffort": False},
+                },
+            },
+            {
+                "id": "gemini-3.8-flash",
+                "name": "Gemini 3.8 Flash",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": True, "reasoningEffort": False},
+                },
+            },
+            {
+                "id": "gpt-5.6-sol-fast",
+                "name": "GPT-5.6 Sol Fast",
+                "modelPickerCategory": "powerful",
+                "modelPickerPriceCategory": "very_high",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": True, "reasoningEffort": True},
+                },
+            },
+            {
+                "id": "claude-opus-5.5",
+                "name": "Claude Opus 5.5",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": True, "reasoningEffort": True},
+                },
+            },
+            {
+                "id": "grok-code-fast-1",
+                "name": "Grok Code Fast 1",
+                "modelPickerCategory": "lightweight",
+                "modelPickerPriceCategory": "low",
+                "capabilities": {
+                    "limits": {
+                        "max_context_window_tokens": 200000,
+                        "max_prompt_tokens": 168000,
+                        "max_output_tokens": 32000,
+                    },
+                    "supports": {"vision": False, "reasoningEffort": False},
+                },
+            },
+        ]
+    }
+    request = AsyncMock(side_effect=lambda *a, **k: deepcopy(payload))
+    rpc_client: Any = SimpleNamespace(request=request)
+    sdk = SimpleNamespace(
+        rpc=ServerRpc(rpc_client),
+        stop=AsyncMock(),
+        start=AsyncMock(),
+        list_models=AsyncMock(side_effect=AssertionError("cached convenience path")),
+    )
+    monkeypatch.setattr(sdk_imports, "ModelsListRequest", ModelsListRequest)
+    provider = GitHubCopilotProvider(client=CopilotClientWrapper(sdk_client=sdk))
+
+    models = {m.id: m for m in await provider.list_models(filters={})}
+    for fast_id in ("claude-haiku-5.5", "gpt-6-luna", "gemini-3.8-flash", "grok-code-fast-1"):
+        caps = models[fast_id].capabilities or []
+        assert "fast" in caps, fast_id
+        assert "cheap" in caps, fast_id
+
+    for non_fast_id in ("auto", "gpt-5.6-sol-fast", "claude-opus-5.5"):
+        caps = models[non_fast_id].capabilities or []
+        assert "fast" not in caps, non_fast_id
+        assert "cheap" not in caps, non_fast_id
+    assert models["auto"].capabilities == []
