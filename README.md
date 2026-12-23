@@ -417,9 +417,16 @@ tier and route, so each tier (for example Opus, Sonnet and Haiku) keeps its own
 latest model. It does not rank tiers by price or quality. A preview stays
 distinct. An alias beats its matching dated snapshot; with snapshots only, the
 newest date wins. Names the provider does not recognize are always kept.
-`get_model_list_info()` returns the active filter schema and defaults
-(`filters_schema`, `default_filters`, `unfiltered`, `override`). Filters only
-change what is listed, never which model a request can name.
+`get_model_list_info()` returns the active filter schema, defaults, and
+live-derived `family_tracks` (`family_tracks`, `filters_schema`,
+`default_filters`, `unfiltered`, `override`). `family_tracks` lists matching
+track-latest glob patterns (such as `claude-sonnet-*`, `gpt-*-astra`,
+`gemini-*-flash`) strictly from the most recent successful non-empty
+`list_models()` response, and clears to `[]` on failure or an empty listing.
+When a glob pattern is configured as `default_model` or passed per request, the
+provider resolves it lazily against live models (preferring stable releases over
+prereleases, then highest version) and pins the concrete model for the session.
+Filters only change what is listed, never which model a request can name.
 
 ## Tool Sequence Repair
 
