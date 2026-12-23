@@ -66,6 +66,7 @@ from .config_loader import (
 from .error_translation import (
     AbortError,
     LLMError,
+    LLMTimeoutError,
     ProviderUnavailableError,
     load_error_config,
     translate_sdk_error,
@@ -591,10 +592,21 @@ class GitHubCopilotProvider:
         self._copilot_models_cache: list[CopilotModelInfo] | None = None
         # One catalog attempt per instance (see warm_model_metadata).
         self._model_metadata_attempted = False
-        # Full discovered live SDK model IDs from the most recent successful live
-        # discovery (before user filter narrowing; cleared on error or empty).
-        # Strict live-only: never populated from hardcoded/static catalogs.
-        self._discovered_live_models: tuple[str, ...] = ()
+        # Live SDK model IDs strictly owned by list_models() for get_model_list_info()
+        # family_tracks. Cleared on any list_models() error or empty result (including
+        # empty filter selection). Never populated by complete() or warm_model_metadata().
+        self._advertised_live_models: tuple[str, ...] = ()
+        self._list_models_seq: int = 0
+        self._advertised_list_seq: int = 0
+        # Live SDK model IDs available for lazy wildcard resolution during inference
+        # (populated by _resolve_model_pattern_async and non-empty list_models()).
+        # Separate from _advertised_live_models so overlapping calls never corrupt state.
+        self._inference_discovered_models: tuple[str, ...] = ()
+        self._inference_discovery_seq: int = 0
+        self._inference_discovered_seq: int = 0
+        # Live SDK model IDs loaded by warm_model_metadata() (never from disk cache),
+        # allowing get_info() to resolve a glob default_model without I/O.
+        self._warmed_live_models: tuple[str, ...] = ()
         # Session-pinned glob pattern -> concrete model ID resolutions.
         self._resolved_model_patterns: dict[str, str] = {}
         self._pattern_resolution_lock = asyncio.Lock()
@@ -736,7 +748,7 @@ class GitHubCopilotProvider:
         return {
             "version": 1,
             "source": "provider-api",
-            "family_tracks": build_family_tracks(self._discovered_live_models),
+            "family_tracks": build_family_tracks(self._advertised_live_models),
             "filters_keyword": "filters",
             "filters_schema": selector_schema(),
             "default_filters": self._model_filters.as_dict(),
@@ -745,60 +757,86 @@ class GitHubCopilotProvider:
         }
 
     def _resolve_model_sync_or_none(self, model_id: str) -> str | None:
-        """Synchronously resolve a glob model pattern from live session state only."""
+        """Synchronously resolve a glob model pattern from live in-memory session state only."""
         if not is_model_pattern(model_id):
             return model_id
         cached = self._resolved_model_patterns.get(model_id)
         if cached is not None:
             return cached
-        if self._discovered_live_models:
-            return resolve_model_pattern(model_id, self._discovered_live_models)
+        for candidates in (self._inference_discovered_models, self._warmed_live_models):
+            if candidates:
+                return resolve_model_pattern(model_id, candidates)
         return None
 
-    async def _resolve_model_pattern_async(self, model_id: str) -> str:
+    async def _resolve_model_pattern_async(
+        self,
+        model_id: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> str:
         """Resolve a glob model pattern lazily against live SDK models and pin for session.
 
-        Concrete model IDs return untouched with zero SDK calls. Glob patterns
-        reuse already-discovered live models on this provider instance if present,
-        otherwise query ``discover_and_map_models(self._client)`` once under an
-        asyncio lock, and pin the resolved concrete model ID for the session lifetime.
+        Reuses already-discovered live inference models on this provider instance if
+        present, otherwise queries ``discover_and_map_models(self._client)`` once
+        under an asyncio lock, and pins the resolved concrete model ID for the
+        session lifetime. Does not populate advertised ``family_tracks``.
+
+        Bounded end-to-end (lock acquisition + discovery) by ``timeout_seconds``
+        (raising ``LLMTimeoutError`` on expiry) and translates ``CancelledError``
+        to ``AbortError`` while releasing the lock cleanly.
 
         Fails closed with a non-retryable ``InvalidRequestError`` when no live model
         matches — never forwards a literal wildcard to the Copilot SDK.
         """
-        if not is_model_pattern(model_id):
-            return model_id
         cached = self._resolved_model_patterns.get(model_id)
         if cached is not None:
             return cached
-        async with self._pattern_resolution_lock:
-            cached = self._resolved_model_patterns.get(model_id)
-            if cached is not None:
-                return cached
-            if not self._discovered_live_models:
-                try:
+
+        async def _resolve_locked() -> str:
+            async with self._pattern_resolution_lock:
+                cached_inner = self._resolved_model_patterns.get(model_id)
+                if cached_inner is not None:
+                    return cached_inner
+                if not self._inference_discovered_models:
+                    self._inference_discovery_seq += 1
+                    discovery_seq = self._inference_discovery_seq
                     models = await discover_and_map_models(self._client)
-                except Exception:
-                    self._discovered_live_models = ()
-                    raise
-                self._discovered_live_models = tuple(dict.fromkeys(m.id for m in models))
-            resolved = resolve_model_pattern(model_id, self._discovered_live_models)
-            if resolved is None:
-                raise InvalidRequestError(
-                    f"Model pattern {model_id!r} matched no available models for this "
-                    "GitHub Copilot account.",
-                    provider=PROVIDER_ID,
-                    model=model_id,
-                    status_code=400,
-                    retryable=False,
+                    discovered = tuple(dict.fromkeys(m.id for m in models))
+                    if discovered and discovery_seq >= self._inference_discovered_seq:
+                        self._inference_discovered_models = discovered
+                        self._inference_discovered_seq = discovery_seq
+                else:
+                    discovered = self._inference_discovered_models
+                resolved = resolve_model_pattern(model_id, discovered)
+                if resolved is None:
+                    raise InvalidRequestError(
+                        f"Model pattern {model_id!r} matched no available models for this "
+                        "GitHub Copilot account.",
+                        provider=PROVIDER_ID,
+                        model=model_id,
+                        status_code=400,
+                        retryable=False,
+                    )
+                self._resolved_model_patterns[model_id] = resolved
+                logger.info(
+                    "[PROVIDER] Resolved model pattern %r -> %r (session-pinned)",
+                    model_id,
+                    resolved,
                 )
-            self._resolved_model_patterns[model_id] = resolved
-            logger.info(
-                "[PROVIDER] Resolved model pattern %r -> %r (session-pinned)",
-                model_id,
-                resolved,
-            )
-            return resolved
+                return resolved
+
+        try:
+            return await asyncio.wait_for(_resolve_locked(), timeout=timeout_seconds)
+        except TimeoutError as exc:
+            raise LLMTimeoutError(
+                f"Timed out resolving model pattern {model_id!r} after {timeout_seconds}s",
+                provider=PROVIDER_ID,
+                model=model_id,
+                retryable=True,
+            ) from exc
+        except asyncio.CancelledError:
+            # Contract: error-hierarchy:AbortError:MUST:1
+            raise AbortError("Request cancelled", provider=PROVIDER_ID) from None
 
     async def list_models(self, *, filters: Mapping[str, object] | None = None) -> list[ModelInfo]:
         """Return a fresh bound-connection catalog, never cached success.
@@ -809,15 +847,27 @@ class GitHubCopilotProvider:
         from a genuine empty list. The SDK lifecycle and external ownership stay
         with the existing wrapper.
         """
-        policy = self._model_filters if filters is None else ModelFilters.parse(filters)
+        self._list_models_seq += 1
+        list_seq = self._list_models_seq
         try:
+            policy = self._model_filters if filters is None else ModelFilters.parse(filters)
+            self._inference_discovery_seq += 1
+            discovery_seq = self._inference_discovery_seq
             models = await discover_and_map_models(self._client)
-        except Exception:
-            self._discovered_live_models = ()
+        except BaseException:
+            if list_seq >= self._advertised_list_seq:
+                self._advertised_live_models = ()
+                self._advertised_list_seq = list_seq
             raise
         by_id = {model.id: model for model in models}
-        self._discovered_live_models = tuple(by_id)
-        return cast(list[ModelInfo], [by_id[model_id] for model_id in policy.select(list(by_id))])
+        selected_ids = policy.select(list(by_id))
+        if list_seq >= self._advertised_list_seq:
+            self._advertised_live_models = tuple(by_id) if selected_ids else ()
+            self._advertised_list_seq = list_seq
+        if by_id and discovery_seq >= self._inference_discovered_seq:
+            self._inference_discovered_models = tuple(by_id)
+            self._inference_discovered_seq = discovery_seq
+        return cast(list[ModelInfo], [by_id[model_id] for model_id in selected_ids])
 
     async def complete(
         self,
@@ -893,7 +943,10 @@ class GitHubCopilotProvider:
         # and pin for the session lifetime. Concrete model IDs pass through untouched
         # with zero extra SDK calls.
         if is_model_pattern(model):
-            model = await self._resolve_model_pattern_async(model)
+            model = await self._resolve_model_pattern_async(
+                model,
+                timeout_seconds=timeout_seconds,
+            )
 
         # Contract: provider-protocol:complete:MUST:20. Before the capability
         # gates below, which read the catalog (a cold cache would defer them to the
@@ -1349,6 +1402,13 @@ class GitHubCopilotProvider:
             return
         if models:
             self._copilot_models_cache = models
+            self._warmed_live_models = tuple(
+                dict.fromkeys(
+                    model_id
+                    for m in models
+                    if isinstance((model_id := getattr(m, "id", None)), str) and model_id
+                )
+            )
 
     def _lookup_copilot_model_info(self, model_id: str) -> CopilotModelInfo | None:
         """Resolve the capability descriptor for ``model_id`` without forcing

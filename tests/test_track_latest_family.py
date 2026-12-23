@@ -21,17 +21,27 @@ from amplifier_module_provider_github_copilot._model_listing import (
     is_model_pattern,
     resolve_model_pattern,
 )
-from amplifier_module_provider_github_copilot.error_translation import AuthenticationError
+from amplifier_module_provider_github_copilot.error_translation import (
+    AbortError,
+    AuthenticationError,
+    LLMTimeoutError,
+)
 from amplifier_module_provider_github_copilot.provider import GitHubCopilotProvider
 from amplifier_module_provider_github_copilot.sdk_adapter import CopilotClientWrapper
 from tests.fixtures.sdk_mocks import MockSDKSession, idle_event
 from tests.test_models import make_sdk_model_info
 
 
-def _request(text: str = "hello", *, model: str | None = None) -> ChatRequest:
+def _request(
+    text: str = "hello",
+    *,
+    model: str | None = None,
+    timeout: float | None = None,
+) -> ChatRequest:
     return ChatRequest(
         messages=[Message(role="user", content=text)],
         model=model,  # type: ignore[arg-type]
+        timeout=timeout,
     )
 
 
@@ -181,7 +191,18 @@ def test_is_model_pattern(model_id: str, expected: bool) -> None:
             ["gemini-3-pro", "gemini-3.5-pro", "gemini-2.5-pro"],
             "gemini-3.5-pro",
         ),
-        # Stable over preview / alpha / beta / exp at same version
+        # Stable ALWAYS beats prerelease (preview / alpha / beta / exp),
+        # even when the prerelease carries a higher version number.
+        (
+            "claude-sonnet-*",
+            ["claude-sonnet-5.5", "claude-sonnet-5.6-preview"],
+            "claude-sonnet-5.5",
+        ),
+        (
+            "gpt-*-astra",
+            ["gpt-6-astra", "gpt-6.1-astra-preview"],
+            "gpt-6-astra",
+        ),
         (
             "claude-sonnet-*",
             [
@@ -202,6 +223,34 @@ def test_is_model_pattern(model_id: str, expected: bool) -> None:
             "gemini-*-pro",
             ["gemini-3.5-pro-exp", "gemini-3.5-pro-preview", "gemini-3.5-pro"],
             "gemini-3.5-pro",
+        ),
+        # Legacy 2-digit compact Claude shorthand (41 == 4.1) must not outrank 4.6
+        (
+            "claude-opus-*",
+            ["claude-opus-41", "claude-opus-4.5", "claude-opus-4.6"],
+            "claude-opus-4.6",
+        ),
+        (
+            "claude-opus-*",
+            ["claude-opus-4", "claude-opus-41"],
+            "claude-opus-41",
+        ),
+        # Embedded "fast" in product name (grok-code-fast-1) is NOT dropped for grok-*,
+        # while trailing -fast suffixes (grok-4.7-fast) remain excluded.
+        (
+            "grok-*",
+            ["grok-code-fast-1"],
+            "grok-code-fast-1",
+        ),
+        (
+            "grok-*",
+            ["grok-code-fast-1", "grok-4.7-fast"],
+            "grok-code-fast-1",
+        ),
+        (
+            "grok-code-*",
+            ["grok-code-fast-1", "grok-code-fast-2"],
+            "grok-code-fast-2",
         ),
         # Preview still resolves when it is the only matching candidate
         (
@@ -446,7 +495,7 @@ async def test_list_models_populates_live_only_tracks_before_filter_narrowing(
         model_filters={"include": ["gpt-*"]},
     )
 
-    # Even when user filters narrow list_models() to GPT-only (or empty []),
+    # When user filters narrow list_models() to a non-empty subset (GPT-only),
     # family_tracks derives from the full live SDK catalog, and omits unmatched families.
     listed = await provider.list_models()
     assert [m.id for m in listed] == ["gpt-6.3-astra"]
@@ -477,9 +526,9 @@ async def test_list_models_populates_live_only_tracks_before_filter_narrowing(
     info["family_tracks"].clear()
     assert provider.get_model_list_info() == snapshot
 
-    # Empty include filter still records full discovered live models
+    # Empty selected listing (e.g. filters={"include": []}) clears advertised family_tracks
     assert await provider.list_models(filters={"include": []}) == []
-    assert provider.get_model_list_info()["family_tracks"] == snapshot["family_tracks"]
+    assert provider.get_model_list_info()["family_tracks"] == []
 
 
 async def test_failed_or_empty_list_models_clears_family_tracks(
@@ -754,3 +803,236 @@ async def test_mount_with_glob_default_model_does_not_trigger_live_pattern_disco
             assert mounted_provider.get_info().defaults["model"] == "claude-sonnet-*"
         finally:
             await cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Review regressions: catalog vs inference isolation, timeouts, cancellation,
+# and real warm_model_metadata() coexistence
+# ---------------------------------------------------------------------------
+
+
+async def test_complete_with_wildcard_does_not_populate_family_tracks_before_list_models(
+    real_model_discovery: None,
+) -> None:
+    client = _RecordingClient([["claude-sonnet-5.5", "gpt-6.3-astra"]])
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    await provider.complete(_request("turn 1"))
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
+    # Strictly owned by list_models(): complete() must NOT publish family_tracks.
+    assert provider.get_model_list_info()["family_tracks"] == []
+
+    # Only after a successful non-empty list_models() call are family_tracks advertised.
+    listed = await provider.list_models()
+    assert len(listed) == 2
+    tracks = {t["id"]: t["resolved_model"] for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks == {"claude-sonnet-*": "claude-sonnet-5.5", "gpt-*-astra": "gpt-6.3-astra"}
+
+
+async def test_empty_and_invalid_filter_list_models_clear_family_tracks_without_disturbing_pins(
+    real_model_discovery: None,
+) -> None:
+    client = _RecordingClient(
+        [
+            ["claude-sonnet-5.5", "gpt-6.3-astra"],
+            ["claude-sonnet-5.6", "gpt-6.4-astra"],
+        ]
+    )
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    # Pin claude-sonnet-* -> claude-sonnet-5.5 via complete(), then advertise tracks.
+    await provider.complete(_request("turn 1"))
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
+    await provider.list_models()
+    assert len(provider.get_model_list_info()["family_tracks"]) == 2
+
+    # Empty selection returns [] AND clears family_tracks, while preserving session pins.
+    assert await provider.list_models(filters={"include": []}) == []
+    assert provider.get_model_list_info()["family_tracks"] == []
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
+
+    # Re-advertise, then pass an invalid filter -> raises ValueError AND clears family_tracks.
+    await provider.list_models()
+    assert len(provider.get_model_list_info()["family_tracks"]) == 2
+    with pytest.raises(ValueError, match="unknown model filter key"):
+        await provider.list_models(filters={"bogus": True})
+    assert provider.get_model_list_info()["family_tracks"] == []
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
+
+    # Pinned model continues working with zero extra discovery calls.
+    calls_before = len(client.list_models_calls)
+    await provider.complete(_request("turn 2"))
+    assert len(client.list_models_calls) == calls_before
+    assert [c["model"] for c in client.session_calls] == [
+        "claude-sonnet-5.5",
+        "claude-sonnet-5.5",
+    ]
+
+
+async def test_delayed_wildcard_discovery_honors_request_timeout_and_releases_lock(
+    real_model_discovery: None,
+) -> None:
+    client = _RecordingClient([["claude-sonnet-5.5"]], discovery_delay=0.5)
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    with pytest.raises(LLMTimeoutError) as exc_info:
+        await provider.complete(_request("timed out", timeout=0.05))
+
+    assert exc_info.value.provider == "github-copilot"
+    assert exc_info.value.retryable is True
+    assert client.session_calls == []
+    assert not provider._pattern_resolution_lock.locked()
+
+    # Once discovery responds promptly, subsequent calls acquire the lock and succeed.
+    client._discovery_delay = 0.0
+    await provider.complete(_request("recovered", timeout=1.0))
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
+
+
+async def test_waiter_timeout_does_not_block_forever_behind_slow_wildcard_discovery(
+    real_model_discovery: None,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedClient(_RecordingClient):
+        async def list_models(self, *, force_refresh: bool = False) -> list[Any]:
+            self.list_models_calls.append(force_refresh)
+            started.set()
+            await release.wait()
+            return [make_sdk_model_info(model_id="claude-sonnet-5.5")]
+
+    client = _GatedClient([])
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    holder = asyncio.create_task(provider.complete(_request("holder", timeout=5.0)))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    # Second concurrent waiter with a short timeout must time out while waiting for the lock.
+    with pytest.raises(LLMTimeoutError):
+        await provider.complete(_request("waiter", timeout=0.05))
+
+    # Release the holder and confirm it completes cleanly with a single discovery RPC.
+    release.set()
+    await holder
+    assert len(client.list_models_calls) == 1
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
+
+
+async def test_cancelling_complete_during_wildcard_discovery_raises_abort_error_and_releases_lock(
+    real_model_discovery: None,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedClient(_RecordingClient):
+        async def list_models(self, *, force_refresh: bool = False) -> list[Any]:
+            self.list_models_calls.append(force_refresh)
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return [make_sdk_model_info(model_id="claude-sonnet-5.5")]
+
+    client = _GatedClient([])
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    task = asyncio.create_task(provider.complete(_request("cancel me")))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+
+    with pytest.raises(AbortError) as exc_info:
+        await task
+    assert exc_info.value.provider == "github-copilot"
+    assert client.session_calls == []
+    assert not provider._pattern_resolution_lock.locked()
+
+    # Subsequent request acquires the released lock and succeeds cleanly.
+    await provider.complete(_request("after cancel"))
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
+
+
+async def test_wildcard_resolution_with_real_warm_model_metadata_and_get_info(
+    real_model_discovery: None,
+) -> None:
+    # Real provider without setting _model_metadata_attempted = True
+    sonnet = make_sdk_model_info(
+        model_id="claude-sonnet-5.5",
+        context_window=200000,
+        max_prompt_tokens=168000,
+        billing_context_max=168000,
+    )
+    sonnet.capabilities.limits.max_output_tokens = 64000
+
+    class _DetailedClient(_RecordingClient):
+        async def list_models(self, *, force_refresh: bool = False) -> list[Any]:
+            self.list_models_calls.append(force_refresh)
+            return [sonnet]
+
+    client = _DetailedClient([])
+    provider = GitHubCopilotProvider(
+        config={"default_model": "claude-sonnet-*"},
+        client=client,  # type: ignore[arg-type]
+    )
+
+    # Running real warm_model_metadata() lets get_info() resolve the glob default
+    # and report live limits without I/O, while keeping family_tracks strictly empty.
+    await provider.warm_model_metadata(timeout_seconds=5.0, at_mount=True)
+    info = provider.get_info()
+    assert info.defaults["model"] == "claude-sonnet-5.5"
+    assert info.defaults["context_window"] == 168000
+    assert info.defaults["max_output_tokens"] == 64000
+    assert provider.get_model_list_info()["family_tracks"] == []
+
+    # Fresh provider going straight to complete() runs both wildcard resolution and
+    # real warm_model_metadata() together cleanly.
+    fresh_client = _DetailedClient([])
+    fresh_provider = GitHubCopilotProvider(
+        config={"default_model": "claude-sonnet-*"},
+        client=fresh_client,  # type: ignore[arg-type]
+    )
+    await fresh_provider.complete(_request("real warm + resolve"))
+    assert [c["model"] for c in fresh_client.session_calls] == ["claude-sonnet-5.5"]
+    assert fresh_provider._model_metadata_attempted is True
+    assert fresh_provider.get_info().defaults["model"] == "claude-sonnet-5.5"
+    assert fresh_provider.get_info().defaults["context_window"] == 168000
+    assert fresh_provider.get_info().defaults["max_output_tokens"] == 64000
+    assert fresh_provider.get_model_list_info()["family_tracks"] == []
+
+
+async def test_overlapping_list_models_failure_does_not_corrupt_inference_resolution(
+    real_model_discovery: None,
+) -> None:
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    call_count = 0
+
+    class _OverlappingClient(_RecordingClient):
+        async def list_models(self, *, force_refresh: bool = False) -> list[Any]:
+            nonlocal call_count
+            self.list_models_calls.append(force_refresh)
+            call_count += 1
+            if call_count == 1:
+                first_started.set()
+                await release_first.wait()
+                return [make_sdk_model_info(model_id="claude-sonnet-5.5")]
+            raise PermissionError("401 Unauthorized")
+
+    client = _OverlappingClient([])
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    complete_task = asyncio.create_task(provider.complete(_request("in-flight")))
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+    # Overlapping list_models() fails while complete() discovery is in flight.
+    with pytest.raises(AuthenticationError):
+        await provider.list_models()
+    assert provider.get_model_list_info()["family_tracks"] == []
+
+    # Release complete() discovery: inference succeeds and pins cleanly without
+    # re-populating advertised family_tracks.
+    release_first.set()
+    await complete_task
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
+    assert provider.get_model_list_info()["family_tracks"] == []

@@ -178,10 +178,14 @@ async def list_models(self, *, filters=None) -> list[ModelInfo]: ...
   all defaults, including `{}` for unfiltered and `include=[]` for none; exclude wins
 - **MUST** match case-insensitive OS-independent globs without changing endpoint IDs
 - **MUST** advertise all active recommendation policy in fresh `get_model_list_info()`
-  version-1 metadata: `source`, `filters_keyword`, `filters_schema`, `default_filters`,
-  `unfiltered`, `override`. Latest-per-family preserves distinct vendors, tiers and
-  routes, compares natural numeric versions, prefers aliases over matching snapshots,
-  and keeps unknown names visible. Exact inference selection is never filtered.
+  version-1 metadata: `source`, `family_tracks`, `filters_keyword`, `filters_schema`,
+  `default_filters`, `unfiltered`, `override`. `family_tracks` is strictly live-only,
+  owned by `list_models()`, empty before a successful non-empty `list_models()` call,
+  and cleared to `[]` whenever `list_models()` fails (including invalid filters) or
+  returns an empty result (including an empty filter selection). Latest-per-family
+  preserves distinct vendors, tiers and routes, compares natural numeric versions,
+  prefers aliases over matching snapshots, and keeps unknown names visible. Exact
+  inference selection is never filtered.
 - **MUST** retry a transient (retryable) catalog failure at most twice within about one second,
   then raise the last typed error; non-retryable errors raise at once; an error is never an empty list
 
