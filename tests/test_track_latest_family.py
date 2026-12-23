@@ -1036,3 +1036,44 @@ async def test_overlapping_list_models_failure_does_not_corrupt_inference_resolu
     assert [c["model"] for c in client.session_calls] == ["claude-sonnet-5.5"]
     assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-5.5"}
     assert provider.get_model_list_info()["family_tracks"] == []
+
+
+async def test_superseded_in_flight_discovery_pins_from_newer_accepted_catalog(
+    real_model_discovery: None,
+) -> None:
+    """An older discovery finishing after a newer list_models() must not pin a stale model."""
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    call_count = 0
+
+    class _OverlappingSuccessClient(_RecordingClient):
+        async def list_models(self, *, force_refresh: bool = False) -> list[Any]:
+            nonlocal call_count
+            self.list_models_calls.append(force_refresh)
+            call_count += 1
+            if call_count == 1:
+                first_started.set()
+                await release_first.wait()
+                return [make_sdk_model_info(model_id="claude-sonnet-4.5")]
+            return [make_sdk_model_info(model_id="claude-sonnet-4.6")]
+
+    client = _OverlappingSuccessClient([])
+    provider = _provider(client, default_model="claude-sonnet-*")
+
+    complete_task = asyncio.create_task(provider.complete(_request("in-flight")))
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+    # Newer list_models() finishes first with 4.6 and wins the sequence guard.
+    listed = await provider.list_models()
+    assert [m.id for m in listed] == ["claude-sonnet-4.6"]
+
+    # Older complete() discovery returns 4.5, but must resolve/pin against accepted 4.6.
+    release_first.set()
+    await complete_task
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-4.6"]
+    assert provider._resolved_model_patterns == {"claude-sonnet-*": "claude-sonnet-4.6"}
+
+    # Subsequent completion stays pinned to 4.6 with no extra discovery.
+    await provider.complete(_request("follow-up"))
+    assert [c["model"] for c in client.session_calls] == ["claude-sonnet-4.6", "claude-sonnet-4.6"]
+    assert len(client.list_models_calls) == 2

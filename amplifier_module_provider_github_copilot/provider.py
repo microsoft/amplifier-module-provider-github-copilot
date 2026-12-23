@@ -805,9 +805,8 @@ class GitHubCopilotProvider:
                     if discovered and discovery_seq >= self._inference_discovered_seq:
                         self._inference_discovered_models = discovered
                         self._inference_discovered_seq = discovery_seq
-                else:
-                    discovered = self._inference_discovered_models
-                resolved = resolve_model_pattern(model_id, discovered)
+                candidates = self._inference_discovered_models
+                resolved = resolve_model_pattern(model_id, candidates)
                 if resolved is None:
                     raise InvalidRequestError(
                         f"Model pattern {model_id!r} matched no available models for this "
